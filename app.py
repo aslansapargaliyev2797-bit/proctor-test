@@ -204,6 +204,15 @@ def presence(sid):
     broadcast(sid, "examiner", msg)
 
 
+def public_base():
+    """Публичный адрес туннеля (если запущен через start.sh), иначе пусто — тогда берётся адрес из браузера."""
+    try:
+        with open(os.path.join(DATA, "public_url.txt")) as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
 def online(sid):
     return bool(room(sid)["examinee"])
 
@@ -686,7 +695,7 @@ def admin_tests():
                     "done": sum(1 for r in rows if r["status"] == "done"),
                     "online": sum(1 for r in rows if online(r["id"])),
                     "counts": {k: len(v) for k, v in qs.items()}})
-    return jsonify(tests=out)
+    return jsonify(tests=out, base=public_base())
 
 
 @app.post("/admin/api/tests")
@@ -738,7 +747,8 @@ def admin_test(tid):
                          "link": url_for("register_page", ttoken=t["token"]),
                          "stage1_minutes": round(t["stage1_seconds"] / 60, 1), "blitz_seconds": t["blitz_seconds"],
                          "reload_limit": t["reload_limit"], "counts": {k: len(v) for k, v in qs.items()}},
-                   sessions=briefs, feed=feed, ready=ready, running=running, ice=ICE_SERVERS, now=now())
+                   sessions=briefs, feed=feed, ready=ready, running=running, ice=ICE_SERVERS, now=now(),
+                   base=public_base())
 
 
 @app.post("/admin/api/test/<int:tid>/action")

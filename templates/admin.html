@@ -6,6 +6,7 @@
 <div class="top"><b>{{ COMPANY }}</b><span style="opacity:.85">· Тестирование с наблюдением — проверяющий</span><span class="sp"></span>
   <a href="/admin/export.xlsx">Все результаты в Excel</a><a href="/admin/logout">Выйти</a></div>
 <div class="wrap">
+  <div class="muted" id="pub" style="margin-bottom:10px"></div>
   <div class="card">
     <h2>Тесты</h2>
     <table>
@@ -39,13 +40,14 @@ async function load() {
   const r = await fetch('/admin/api/tests');
   if (r.status === 401) { location.href = '/admin/login'; return; }
   const d = await r.json();
+  $('pub').innerHTML = d.base ? `Публичный адрес (открывается без входа в GitHub): <a href="${esc(d.base)}/admin">${esc(d.base)}/admin</a>` : '';
   $('list').innerHTML = d.tests.length ? d.tests.map((t) => `<tr>
       <td><b>${esc(t.name)}</b></td><td class="muted">${esc(t.created)}</td>
       <td>${t.is_open ? '<span class="badge ok">открыта</span>' : '<span class="badge">закрыта</span>'}</td>
       <td>${t.total}</td><td>${t.online ? `<span class="dot on"></span>${t.online}` : '0'}</td><td>${t.done}</td>
       <td>${t.counts[1]} / ${t.counts[2]} / ${t.counts[3]}</td>
       <td style="white-space:nowrap"><a class="btn small" href="/admin/test/${t.id}">Открыть</a>
-        <button class="sec small" data-link="${esc(location.origin + t.link)}">Ссылка для работников</button></td></tr>`).join('')
+        <button class="sec small" data-link="${esc((d.base || location.origin) + t.link)}">Ссылка для работников</button></td></tr>`).join('')
     : '<tr><td colspan="8" class="muted">Тестов пока нет. Создайте первый ниже.</td></tr>';
   document.querySelectorAll('[data-link]').forEach((b) => {
     b.onclick = () => navigator.clipboard.writeText(b.dataset.link).then(() => { b.textContent = 'Скопировано'; setTimeout(() => { b.textContent = 'Ссылка для работников'; }, 1500); });

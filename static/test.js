@@ -58,7 +58,7 @@ function render() {
   document.title = t.name + ' — проверяющий';
   $('hName').textContent = t.name;
   $('xls').href = `/admin/export.xlsx?test=${t.id}`;
-  $('link').textContent = location.origin + t.link;
+  $('link').textContent = (D.base || location.origin) + t.link;
   $('sOpen').innerHTML = t.is_open ? '<span class="badge ok">открыта</span>' : '<span class="badge">закрыта</span>';
   $('bOpen').textContent = t.is_open ? 'Закрыть регистрацию' : 'Открыть регистрацию';
   $('sTotal').textContent = D.sessions.length;
