@@ -6,7 +6,6 @@ const STAGES = { 1: 'Классический тест', 2: 'Ситуацион�
 const KIND = { violation: ['Нарушение', 'bad'], manual: ['Зафиксировано вами', 'bad'], reload: ['Обновление страницы', 'warn'], stage: ['Ход теста', ''], info: ['Информация', ''] };
 
 let D = null, endAt = null, s2Filled = false, examineeHere = false;
-let ws = null, pc = null, curOid = null, pendingIce = [], streamIds = {};
 
 async function post(body) {
   const r = await fetch(`/admin/api/session/${SID}/action`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
@@ -32,7 +31,7 @@ function show(d) {
   if (d.blocked) txt += ' — ЗАБЛОКИРОВАН (лимит обновлений)';
   else if (d.paused && /^(stage|wait)/.test(d.status)) txt += ' — пауза: ' + (d.pause_name || '');
   $('hStatus').innerHTML = `<span class="dot ${examineeHere ? 'on' : ''}"></span><span class="badge ${cls}">${esc(txt)}</span>`;
-  $('link').textContent = location.origin + d.link;
+  if (d.test) { $('back').href = '/admin/test/' + d.test.id; $('back').textContent = '← ' + d.test.name; }
   endAt = d.remaining_now != null ? performance.now() + d.remaining_now * 1000 : null;
   $('sS1').textContent = `${d.s1[0]} / ${d.s1[1]}` + (d.status === 'stage1' ? ` (отвечено ${d.answered[1]})` : '');
   $('sS2').textContent = d.stage2_score == null ? '—' : `${d.stage2_score} / 10`;
@@ -46,10 +45,7 @@ function show(d) {
   else bs.classList.add('hidden');
   $('bUnblock').classList.toggle('hidden', !d.blocked);
   $('bFinish').classList.toggle('hidden', d.status === 'done');
-  if (d.status === 'done') {
-    clearVideo();
-    $('nCam').textContent = $('nScr').textContent = 'Тест завершён';
-  }
+  $('bDelete').classList.toggle('hidden', d.status !== 'done' && examineeHere);
 
   $('s2').innerHTML = d.stage2.map((q, i) => `<div style="margin-bottom:14px"><h3>Задание ${i + 1}</h3>
       <div style="display:flex;gap:10px">${q.image ? `<a href="${esc(q.image)}" target="_blank"><img src="${esc(q.image)}" style="width:140px;border-radius:6px"></a>` : ''}
@@ -84,19 +80,10 @@ function msg(text, ok) { $('actMsg').innerHTML = `<div class="${ok ? 'okmsg' : '
 
 $('bStart').onclick = async () => { try { show(await post({ action: 'start', stage: +$('bStart').dataset.stage })); } catch (e) { msg(e.message); } };
 $('bUnblock').onclick = async () => { try { show(await post({ action: 'unblock' })); } catch (e) { msg(e.message); } };
-$('bLink').onclick = () => navigator.clipboard.writeText(location.origin + D.link).then(() => msg('Ссылка скопирована', true));
-
-function grab(video) {
-  if (!video.videoWidth) return null;
-  const cv = $('cv'); const k = Math.min(1, 1280 / video.videoWidth);
-  cv.width = Math.round(video.videoWidth * k); cv.height = Math.round(video.videoHeight * k);
-  cv.getContext('2d').drawImage(video, 0, 0, cv.width, cv.height);
-  return cv.toDataURL('image/jpeg', 0.7);
-}
 
 $('bManual').onclick = async () => {
   try {
-    show(await post({ action: 'manual', comment: $('vComment').value, cam: grab($('vCam')), screen: grab($('vScr')) }));
+    show(await post({ action: 'manual', comment: $('vComment').value, cam: grabFrame($('vCam')), screen: grabFrame($('vScr')) }));
     $('vComment').value = '';
     msg('Нарушение записано в журнал', true);
   } catch (e) { msg(e.message); }
@@ -110,69 +97,31 @@ $('bFinish').onclick = () => {
   $('mYes').onclick = async () => { $('modal').classList.add('hidden'); try { show(await post({ action: 'finish', comment: $('finReason').value })); } catch (e) { msg(e.message); } };
 };
 
+$('bDelete').onclick = () => {
+  $('modalBody').innerHTML = `<p>Удалить запись этого работника вместе с ответами и снимками? Это нельзя отменить.</p><p class="row"><button class="bad" id="mYes">Удалить</button><button class="sec" id="mNo">Отмена</button></p>`;
+  $('modal').classList.remove('hidden');
+  $('mNo').onclick = () => $('modal').classList.add('hidden');
+  $('mYes').onclick = async () => { const j = await post({ action: 'delete' }); location.href = j.test_id ? '/admin/test/' + j.test_id : '/admin'; };
+};
+
 $('bS2').onclick = async () => {
   try { show(await post({ action: 'stage2', score: $('s2score').value, comment: $('s2comment').value })); $('s2msg').innerHTML = '<div class="okmsg">Оценка сохранена</div>'; }
   catch (e) { $('s2msg').innerHTML = `<div class="err">${esc(e.message)}</div>`; }
 };
 
 // ---------------------------------------------------------------- видео
-function connectWS() {
-  ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws/examiner/${SID}`);
-  ws.onopen = () => sendSig({ kind: 'want-offer' });
-  ws.onmessage = (ev) => {
-    const m = JSON.parse(ev.data);
-    if (m.type === 'update') load();
-    else if (m.type === 'presence') {
-      const was = examineeHere; examineeHere = m.examinee;
-      if (!examineeHere) clearVideo();
-      else if (!was) sendSig({ kind: 'want-offer' });
-      if (D) show(D);
-    } else if (m.type === 'signal') onSignal(m.data);
-  };
-  ws.onclose = () => setTimeout(connectWS, 2000);
-}
-setInterval(() => { if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type: 'ping' })); }, 20000);
-const sendSig = (data) => { if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type: 'signal', data })); };
-
-function clearVideo() {
-  $('vCam').srcObject = null; $('vScr').srcObject = null;
-  $('nCam').classList.remove('hidden'); $('nScr').classList.remove('hidden');
-  $('nCam').textContent = 'Нет видео'; $('nScr').textContent = 'Нет видео';
+let viewer = null;
+function setNone(on, text) {
+  for (const id of ['nCam', 'nScr']) { $(id).classList.toggle('hidden', !on); if (text) $(id).textContent = text; }
 }
 
-async function onSignal(d) {
-  if (d.kind === 'offer') {
-    if (pc) { try { pc.close(); } catch (e) { /* */ } }
-    curOid = d.oid; pendingIce = []; streamIds = { [d.cam]: 'vCam', [d.screen]: 'vScr' };
-    const p = pc = new RTCPeerConnection({ iceServers: (D && D.ice) || [] });
-    p.onicecandidate = (e) => { if (e.candidate) sendSig({ kind: 'ice', oid: d.oid, candidate: e.candidate }); };
-    p.ontrack = (e) => {
-      const st = e.streams[0]; const id = streamIds[st.id];
-      if (!id || p !== pc) return;
-      $(id).srcObject = st;
-      $(id === 'vCam' ? 'nCam' : 'nScr').classList.add('hidden');
-      e.track.addEventListener('ended', () => $(id === 'vCam' ? 'nCam' : 'nScr').classList.remove('hidden'));
-    };
-    p.onconnectionstatechange = () => {
-      if (p === pc && p.connectionState === 'failed') {
-        $('nCam').textContent = $('nScr').textContent = 'Видео не проходит через сеть. Нужен TURN-сервер (см. инструкцию).';
-        $('nCam').classList.remove('hidden'); $('nScr').classList.remove('hidden');
-      }
-    };
-    try {
-      await p.setRemoteDescription(d.sdp);
-      const ans = await p.createAnswer();
-      await p.setLocalDescription(ans);
-      if (p !== pc) return;
-      sendSig({ kind: 'answer', oid: d.oid, sdp: p.localDescription });
-      for (const c of pendingIce) { try { await p.addIceCandidate(c); } catch (e) { /* */ } }
-      pendingIce = [];
-    } catch (e) { /* устаревшее предложение */ }
-  } else if (d.kind === 'ice' && d.oid === curOid && pc) {
-    if (!pc.remoteDescription) pendingIce.push(d.candidate);
-    else { try { await pc.addIceCandidate(d.candidate); } catch (e) { /* */ } }
-  }
-}
-
-load().then(connectWS);
+load().then(() => {
+  window.ICE = D ? D.ice : [];
+  viewer = new Viewer(SID, $('vCam'), $('vScr'), 'high', {
+    onUpdate: load,
+    onPresence: (sid, here) => { examineeHere = here; if (D) show(D); },
+    onVideo: (sid, on) => setNone(!on, on ? null : (D && D.status === 'done' ? 'Тест завершён' : 'Нет видео')),
+    onFail: () => setNone(true, 'Видео не проходит через сеть. Нужен TURN-сервер (см. инструкцию).'),
+  });
+});
 setInterval(load, 5000);

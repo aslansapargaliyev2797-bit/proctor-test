@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{ test.name }} — тестирование</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<div class="top"><b>{{ COMPANY }}</b><span style="opacity:.85">· {{ test.name }}</span></div>
+<div class="wrap narrow">
+  {% if not test.is_open %}
+  <div class="card"><h2>Регистрация закрыта</h2><p>Регистрация на этот тест закрыта. Обратитесь к проверяющему.</p></div>
+  {% else %}
+  <div class="card" id="resume" style="display:none">
+    <h2>Вы уже начали этот тест</h2>
+    <p id="resumeWho"></p>
+    <p class="row"><a class="btn" id="resumeLink" href="#" style="flex:0 0 auto">Вернуться к своему тесту</a></p>
+  </div>
+  <form class="card" id="form">
+    <h2>Регистрация на тест</h2>
+    <p class="muted">Тест из трёх этапов: классический тест, ситуационный тест и блиц. Нужен компьютер с камерой и браузер Chrome или Edge.</p>
+    <label>Фамилия, имя, отчество *</label>
+    <input type="text" id="fio" autocomplete="name" required>
+    <div style="height:12px"></div>
+    <div class="row">
+      <div>
+        <label>Филиал *</label>
+        <select id="branch" required>
+          <option value="">— выберите —</option>
+          {% for b in branches %}<option>{{ b }}</option>{% endfor %}
+        </select>
+      </div>
+      <div><label>Должность *</label><input type="text" id="position" required></div>
+    </div>
+    <h3 style="margin-top:18px">Согласие на обработку персональных данных</h3>
+    <p class="muted" style="font-size:14px">Во время тестирования проверяющий в реальном времени видит изображение с камеры вашего компьютера и ваш рабочий стол.
+      Видео не записывается. При нарушениях правил (переход на другую вкладку или окно, выход из полноэкранного режима,
+      отключение камеры или показа экрана) сохраняется снимок камеры и экрана, событие записывается в журнал.
+      Сохраняются: ФИО, филиал, должность, ответы, баллы, журнал событий и снимки нарушений. Данные обрабатываются
+      в соответствии с Законом Республики Казахстан от 21 мая 2013 года № 94-V «О персональных данных и их защите».</p>
+    <label style="display:flex;gap:8px;align-items:flex-start;color:var(--ink);font-size:15px">
+      <input type="checkbox" id="agree" style="margin-top:4px"> Я согласен(-на) на обработку персональных данных и наблюдение во время теста</label>
+    <p><button id="bGo" type="submit" disabled>Зарегистрироваться и перейти к тесту</button></p>
+    <div id="err"></div>
+  </form>
+  {% endif %}
+</div>
+<script>
+(function () {
+  const TT = {{ test.token|tojson }};
+  const KEY = 'ica_test_' + TT;
+  const $ = (id) => document.getElementById(id);
+  if (!$('form')) return;
+  let saved = null;
+  try { saved = localStorage.getItem(KEY); } catch (e) { /* */ }
+  if (saved) {
+    fetch('/api/t/' + saved + '/state').then((r) => r.ok ? r.json() : null).then((st) => {
+      if (st && st.status !== 'done') {
+        $('resume').style.display = '';
+        $('resumeWho').textContent = 'Зарегистрирован(-а): ' + st.fio + '. Ваши ответы сохранены.';
+        $('resumeLink').href = '/t/' + saved;
+      } else {
+        try { localStorage.removeItem(KEY); } catch (e) { /* */ }
+      }
+    }).catch(() => {});
+  }
+  $('agree').onchange = () => { $('bGo').disabled = !$('agree').checked; };
+  $('form').onsubmit = async (e) => {
+    e.preventDefault();
+    $('err').innerHTML = '';
+    $('bGo').disabled = true;
+    try {
+      const r = await fetch('/api/test/' + TT + '/register', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ fio: $('fio').value, branch: $('branch').value, position: $('position').value, consent: $('agree').checked }),
+      });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(j.error || ('Ошибка ' + r.status));
+      try { localStorage.setItem(KEY, j.token); } catch (e2) { /* */ }
+      location.href = '/t/' + j.token;
+    } catch (ex) {
+      $('err').innerHTML = '<div class="err"></div>';
+      $('err').firstChild.textContent = ex.message;
+      $('bGo').disabled = false;
+    }
+  };
+})();
+</script>
+</body>
+</html>

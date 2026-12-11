@@ -21,7 +21,7 @@ let localPause = null;        // причина паузы, замеченная
 let renderedKey = '';
 let unloading = false;        // страница закрывается/обновляется — это не нарушение «ушёл с вкладки»
 let endAt = null;             // момент окончания таймера (performance.now)
-let ws = null, pc = null, offerId = 0, examinerHere = false;
+let ws = null;
 const saveTimers = {};
 
 // ---------------------------------------------------------------- сервер
@@ -40,6 +40,7 @@ function setState(st) {
   const prev = S;
   S = st;
   $('who').textContent = S.fio || '';
+  $('tname').textContent = S.test_name ? '· ' + S.test_name : '';
   if (S.remaining != null) endAt = performance.now() + S.remaining * 1000; else endAt = null;
   if (prev && prev.paused && !S.paused && !S.blocked) localPause = null;
   render();
@@ -92,7 +93,6 @@ async function goFullscreenAndContinue() {
   monitoring = true;
   localPause = null;
   setState(await api('ready', {}));
-  if (examinerHere) startRTC();
 }
 
 function snapshot() {
@@ -135,50 +135,82 @@ document.addEventListener('copy', () => {
   if (monitoring && testRunning()) api('event', { kind: 'violation', text: 'Попытка скопировать текст со страницы теста' }).catch(() => {});
 });
 
-// ---------------------------------------------------------------- видео для проверяющего (WebRTC)
+// ---------------------------------------------------------------- видео для проверяющих (WebRTC)
+// Каждый открытый экран проверяющего — отдельное соединение: в сетке группы видео уменьшенное,
+// на странице одного работника — полное.
+const peers = {};   // pid -> { pc, oid, quality }
+let oidSeq = 0;
+
 function connectWS() {
   ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws/examinee/${TOKEN}`);
   ws.onmessage = (ev) => {
     const m = JSON.parse(ev.data);
     if (m.type === 'state') refresh();
-    else if (m.type === 'presence') {
-      const was = examinerHere; examinerHere = m.examiner;
-      if (examinerHere && !was && live(camStream) && live(scrStream)) startRTC();
-    } else if (m.type === 'signal') onSignal(m.data);
+    else if (m.type === 'peer-left') closePeer(m.pid);
+    else if (m.type === 'signal') onSignal(m.data);
   };
   ws.onopen = () => {
     if (monitoring && !localPause && S && S.paused && S.pause_reason === 'disconnect') api('ready', {}).then(setState).catch(() => {});
   };
-  ws.onclose = () => setTimeout(connectWS, 2000);
+  ws.onclose = () => { Object.keys(peers).forEach(closePeer); setTimeout(connectWS, 2000); };
 }
 setInterval(() => { if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type: 'ping' })); }, 20000);
 
 const sendSig = (data) => { if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type: 'signal', data })); };
 
-function mediaChanged() { if (examinerHere && live(camStream) && live(scrStream)) startRTC(); }
+function closePeer(pid) {
+  const pr = peers[pid];
+  if (pr && pr.pc) { try { pr.pc.close(); } catch (e) { /* */ } }
+  delete peers[pid];
+}
 
-async function startRTC() {
-  if (!live(camStream) || !live(scrStream)) return;
-  if (pc) { try { pc.close(); } catch (e) { /* */ } }
-  const oid = ++offerId;
-  const p = pc = new RTCPeerConnection({ iceServers: (S && S.ice) || [] });
+function mediaChanged() { Object.keys(peers).forEach(startRTC); }
+
+async function applyQuality(p, quality) {
+  if (quality !== 'low') return;
+  const scrTracks = scrStream ? scrStream.getVideoTracks() : [];
+  for (const snd of p.getSenders()) {
+    if (!snd.track) continue;
+    const prm = snd.getParameters();
+    if (!prm.encodings || !prm.encodings.length) prm.encodings = [{}];
+    Object.assign(prm.encodings[0], scrTracks.includes(snd.track)
+      ? { scaleResolutionDownBy: 2.5, maxFramerate: 2, maxBitrate: 250000 }
+      : { scaleResolutionDownBy: 2, maxFramerate: 5, maxBitrate: 120000 });
+    try { await snd.setParameters(prm); } catch (e) { /* браузер не поддерживает — останется полное качество */ }
+  }
+}
+
+async function startRTC(pid) {
+  const pr = peers[pid];
+  if (!pr || !live(camStream) || !live(scrStream)) return;
+  if (pr.pc) { try { pr.pc.close(); } catch (e) { /* */ } }
+  const oid = ++oidSeq;
+  pr.oid = oid;
+  const p = pr.pc = new RTCPeerConnection({ iceServers: (S && S.ice) || [] });
   camStream.getTracks().forEach((t) => p.addTrack(t, camStream));
   scrStream.getTracks().forEach((t) => p.addTrack(t, scrStream));
-  p.onicecandidate = (e) => { if (e.candidate && oid === offerId) sendSig({ kind: 'ice', oid, candidate: e.candidate }); };
+  p.onicecandidate = (e) => { if (e.candidate && pr.oid === oid) sendSig({ kind: 'ice', to: pid, oid, candidate: e.candidate }); };
   try {
     const offer = await p.createOffer();
     await p.setLocalDescription(offer);
-    if (oid !== offerId) return;
-    sendSig({ kind: 'offer', oid, sdp: p.localDescription, cam: camStream.id, screen: scrStream.id });
+    if (pr.oid !== oid) return;
+    await applyQuality(p, pr.quality);
+    sendSig({ kind: 'offer', to: pid, oid, sdp: p.localDescription, cam: camStream.id, screen: scrStream.id });
   } catch (e) { /* соединение заменено новым */ }
 }
 
 async function onSignal(d) {
-  if (d.kind === 'want-offer') { startRTC(); return; }
-  if (!pc || d.oid !== offerId) return;
+  if (d.kind === 'want-offer') {
+    peers[d.from] = peers[d.from] || {};
+    peers[d.from].quality = d.quality || 'high';
+    startRTC(d.from);
+    return;
+  }
+  const pr = peers[d.from];
+  if (!pr || !pr.pc || d.oid !== pr.oid) return;
   try {
-    if (d.kind === 'answer') await pc.setRemoteDescription(d.sdp);
-    else if (d.kind === 'ice') await pc.addIceCandidate(d.candidate);
+    if (d.kind === 'answer') await pr.pc.setRemoteDescription(d.sdp);
+    else if (d.kind === 'ice') await pr.pc.addIceCandidate(d.candidate);
   } catch (e) { /* устаревшее сообщение */ }
 }
 
@@ -281,6 +313,7 @@ function render() {
       <p>Этап 3 «Блиц»: <b>${r.s3[0]} из ${r.s3[1]}</b></p>
       <p class="muted">Можно закрыть страницу и выйти из полноэкранного режима.</p></div>`;
     monitoring = false;
+    try { if (window.TEST_TOKEN) localStorage.removeItem('ica_test_' + window.TEST_TOKEN); } catch (e) { /* */ }
     try { camStream && camStream.getTracks().forEach((t) => t.stop()); scrStream && scrStream.getTracks().forEach((t) => t.stop()); } catch (e) { /* */ }
     $('selfCam').classList.add('hidden');
     if (document.fullscreenElement) document.exitFullscreen().catch(() => {});

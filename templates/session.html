@@ -3,7 +3,7 @@
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Наблюдение — тестирование</title><link rel="stylesheet" href="/static/style.css"></head>
 <body>
-<div class="top"><a href="/admin">← Все тесты</a><b id="hFio">…</b><span class="sp"></span><span id="hStatus"></span></div>
+<div class="top"><a href="/admin" id="back">← Все тесты</a><b id="hFio">…</b><span class="sp"></span><span id="hStatus"></span></div>
 <div class="wrap" style="max-width:1400px">
   <div class="card">
     <div class="row" style="align-items:center">
@@ -18,10 +18,8 @@
       <div style="flex:2 1 300px;display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end">
         <button id="bStart" class="hidden"></button>
         <button id="bUnblock" class="hidden bad">Разрешить продолжить</button>
-        <button id="bLink" class="sec">Скопировать ссылку для проверяемого</button>
       </div>
     </div>
-    <div class="muted" style="margin-top:8px">Ссылка для проверяемого: <span class="mono" id="link"></span></div>
   </div>
 
   <div class="videos">
@@ -34,6 +32,7 @@
       <div style="flex:3 1 300px"><label>Комментарий к нарушению (необязательно)</label><input type="text" id="vComment" placeholder="например: смотрит в телефон"></div>
       <div style="flex:0 0 auto"><button class="bad" id="bManual">Зафиксировать нарушение (снимок)</button></div>
       <div style="flex:0 0 auto"><button class="sec" id="bFinish">Завершить тест досрочно</button></div>
+      <div style="flex:0 0 auto"><button class="sec" id="bDelete">Удалить запись</button></div>
     </div>
     <div id="actMsg"></div>
   </div>
@@ -55,9 +54,9 @@
     </div>
   </div>
 </div>
-<canvas id="cv" class="hidden"></canvas>
 <div class="modal-bg hidden" id="modal"><div class="card" id="modalBody"></div></div>
 <script>window.SID = {{ sid }};</script>
+<script src="/static/viewer.js"></script>
 <script src="/static/session.js"></script>
 </body>
 </html>

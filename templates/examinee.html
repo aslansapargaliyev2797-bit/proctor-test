@@ -7,7 +7,7 @@
 <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
-<div class="top"><b>Трёхэтапное тестирование</b><span class="sp"></span><span id="who"></span></div>
+<div class="top"><b>{{ COMPANY }}</b><span id="tname" style="opacity:.85"></span><span class="sp"></span><span id="who"></span></div>
 <div class="wrap narrow" id="app"><div class="card">Загрузка…</div></div>
 
 <div class="overlay hidden" id="panel"><div class="card" id="panelBody"></div></div>
@@ -17,7 +17,7 @@
 <video id="hidScreen" autoplay muted playsinline style="position:fixed;left:-10000px;top:0;width:320px;height:200px"></video>
 <canvas id="cv" class="hidden"></canvas>
 
-<script>window.TOKEN = {{ token|tojson }};</script>
+<script>window.TOKEN = {{ token|tojson }}; window.TEST_TOKEN = {{ test_token|tojson }};</script>
 <script src="/static/examinee.js"></script>
 </body>
 </html>

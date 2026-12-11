@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="ru">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Тест — проверяющий</title><link rel="stylesheet" href="/static/style.css"></head>
+<body>
+<div class="top"><a href="/admin">← Все тесты</a><b id="hName">…</b><span class="sp"></span>
+  <a id="xls" href="#">Результаты теста в Excel</a></div>
+<div class="wrap" style="max-width:1500px">
+  <div class="row" style="align-items:stretch">
+    <div class="card" style="flex:3 1 520px">
+      <h3>Ссылка для работников</h3>
+      <div class="row" style="align-items:center">
+        <div class="mono" id="link" style="flex:3 1 300px"></div>
+        <div style="flex:0 0 auto"><button class="sec small" id="bCopy">Скопировать</button></div>
+        <div style="flex:0 0 auto"><button class="sec small" id="bOpen"></button></div>
+      </div>
+      <div class="stat" style="margin-top:12px">
+        <div><span class="muted">Регистрация</span><b id="sOpen">—</b></div>
+        <div><span class="muted">Зарегистрировано</span><b id="sTotal">0</b></div>
+        <div><span class="muted">Сейчас онлайн</span><b id="sOnline">0</b></div>
+        <div><span class="muted">Завершили</span><b id="sDone">0</b></div>
+      </div>
+    </div>
+    <div class="card" style="flex:2 1 380px">
+      <h3>Запуск этапов</h3>
+      <div style="display:flex;flex-direction:column;gap:8px" id="startBtns"></div>
+      <div class="muted" id="running" style="margin-top:8px"></div>
+      <div id="startMsg"></div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Сейчас проходят <span class="muted" id="activeCount"></span></h2>
+    <p class="muted" style="margin-top:-6px">Красная рамка — нарушение за последние 30 секунд, тест на паузе или заблокирован. Нажмите на плитку, чтобы открыть работника крупно в новой вкладке.</p>
+    <div class="tiles" id="tiles"></div>
+    <div class="muted" id="noActive">Пока никто не подключился. Отправьте работникам ссылку выше.</div>
+  </div>
+
+  <div class="grid2">
+    <div class="card">
+      <h2>Все участники</h2>
+      <table>
+        <thead><tr><th>ФИО / филиал, должность</th><th>Статус</th><th>Э1</th><th>Э2</th><th>Э3</th><th>Итого</th><th>Нар.</th><th></th></tr></thead>
+        <tbody id="list"></tbody>
+      </table>
+    </div>
+    <div class="card">
+      <h2>Нарушения</h2>
+      <div class="events" id="feed"></div>
+    </div>
+  </div>
+
+  <details class="card">
+    <summary style="cursor:pointer;font-weight:600">Настройки и вопросы теста</summary>
+    <p class="muted">Изменения применяются к работникам, которые зарегистрируются после сохранения.</p>
+    <div class="row">
+      <div style="flex:2 1 300px"><label>Название</label><input type="text" id="setName"></div>
+      <div><label>Минут на этап 1</label><input type="number" id="setM" min="1" max="240"></div>
+      <div><label>Секунд на вопрос блица</label><input type="number" id="setB" min="3" max="300"></div>
+      <div><label>Лимит обновлений (0 — без лимита)</label><input type="number" id="setR" min="0" max="50"></div>
+      <div style="flex:0 0 auto"><button class="small" id="bSet">Сохранить</button></div>
+    </div>
+    <div id="setMsg"></div>
+    <p id="qinfo" style="margin-top:16px"></p>
+    <div class="row" style="align-items:center">
+      <div style="flex:0 0 auto"><a class="btn sec small" id="qdl" href="#">Скачать вопросы теста</a></div>
+      <div style="flex:2 1 260px"><input type="file" id="qfile" accept=".xlsx"></div>
+      <div style="flex:0 0 auto"><button class="small" id="bQ">Заменить вопросы</button></div>
+      <div style="flex:0 0 auto"><button class="sec small" id="bDel">Удалить тест</button></div>
+    </div>
+    <div id="qmsg"></div>
+  </details>
+</div>
+<script>window.TID = {{ tid }};</script>
+<script src="/static/viewer.js"></script>
+<script src="/static/test.js"></script>
+</body>
+</html>
