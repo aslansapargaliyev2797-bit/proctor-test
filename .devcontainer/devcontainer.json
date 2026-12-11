@@ -1,0 +1,14 @@
+{
+  "name": "Тестирование с наблюдением",
+  "image": "mcr.microsoft.com/devcontainers/python:3.12",
+  "containerEnv": {
+    "TZ": "Asia/Qyzylorda",
+    "ADMIN_PASSWORD": "admin"
+  },
+  "postCreateCommand": "pip install -r requirements.txt",
+  "postAttachCommand": "bash start.sh",
+  "forwardPorts": [5000],
+  "portsAttributes": {
+    "5000": { "label": "Тестирование", "onAutoForward": "openBrowser" }
+  }
+}

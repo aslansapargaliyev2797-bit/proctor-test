@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Тестирование</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<div class="top"><b>Трёхэтапное тестирование</b><span class="sp"></span><span id="who"></span></div>
+<div class="wrap narrow" id="app"><div class="card">Загрузка…</div></div>
+
+<div class="overlay hidden" id="panel"><div class="card" id="panelBody"></div></div>
+<div class="modal-bg hidden" id="modal"><div class="card" id="modalBody"></div></div>
+
+<video id="selfCam" class="selfview hidden" autoplay muted playsinline></video>
+<video id="hidScreen" autoplay muted playsinline style="position:fixed;left:-10000px;top:0;width:320px;height:200px"></video>
+<canvas id="cv" class="hidden"></canvas>
+
+<script>window.TOKEN = {{ token|tojson }};</script>
+<script src="/static/examinee.js"></script>
+</body>
+</html>

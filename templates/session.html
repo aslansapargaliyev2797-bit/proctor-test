@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="ru">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Наблюдение — тестирование</title><link rel="stylesheet" href="/static/style.css"></head>
+<body>
+<div class="top"><a href="/admin">← Все тесты</a><b id="hFio">…</b><span class="sp"></span><span id="hStatus"></span></div>
+<div class="wrap" style="max-width:1400px">
+  <div class="card">
+    <div class="row" style="align-items:center">
+      <div class="stat" style="flex:3 1 500px">
+        <div><span class="muted">Этап / таймер</span><b id="sTimer">—</b></div>
+        <div><span class="muted">Этап 1</span><b id="sS1">—</b></div>
+        <div><span class="muted">Этап 2</span><b id="sS2">—</b></div>
+        <div><span class="muted">Этап 3</span><b id="sS3">—</b></div>
+        <div><span class="muted">Нарушений</span><b id="sV">0</b></div>
+        <div><span class="muted">Обновлений страницы</span><b id="sR">0</b></div>
+      </div>
+      <div style="flex:2 1 300px;display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end">
+        <button id="bStart" class="hidden"></button>
+        <button id="bUnblock" class="hidden bad">Разрешить продолжить</button>
+        <button id="bLink" class="sec">Скопировать ссылку для проверяемого</button>
+      </div>
+    </div>
+    <div class="muted" style="margin-top:8px">Ссылка для проверяемого: <span class="mono" id="link"></span></div>
+  </div>
+
+  <div class="videos">
+    <div class="vbox cam"><span class="cap">Камера</span><video id="vCam" autoplay muted playsinline></video><div class="none" id="nCam">Нет видео</div></div>
+    <div class="vbox"><span class="cap">Рабочий стол</span><video id="vScr" autoplay muted playsinline></video><div class="none" id="nScr">Нет видео</div></div>
+  </div>
+
+  <div class="card" style="margin-top:12px">
+    <div class="row">
+      <div style="flex:3 1 300px"><label>Комментарий к нарушению (необязательно)</label><input type="text" id="vComment" placeholder="например: смотрит в телефон"></div>
+      <div style="flex:0 0 auto"><button class="bad" id="bManual">Зафиксировать нарушение (снимок)</button></div>
+      <div style="flex:0 0 auto"><button class="sec" id="bFinish">Завершить тест досрочно</button></div>
+    </div>
+    <div id="actMsg"></div>
+  </div>
+
+  <div class="grid2">
+    <div class="card">
+      <h2>Этап 2 — ответы и оценка</h2>
+      <div id="s2"></div>
+      <div class="row">
+        <div style="flex:0 0 140px"><label>Балл (0–10)</label><input type="number" id="s2score" min="0" max="10" step="0.5"></div>
+        <div><label>Комментарий</label><input type="text" id="s2comment"></div>
+        <div style="flex:0 0 auto"><button id="bS2">Сохранить оценку</button></div>
+      </div>
+      <div id="s2msg"></div>
+    </div>
+    <div class="card">
+      <h2>Журнал событий</h2>
+      <div class="events" id="events"></div>
+    </div>
+  </div>
+</div>
+<canvas id="cv" class="hidden"></canvas>
+<div class="modal-bg hidden" id="modal"><div class="card" id="modalBody"></div></div>
+<script>window.SID = {{ sid }};</script>
+<script src="/static/session.js"></script>
+</body>
+</html>

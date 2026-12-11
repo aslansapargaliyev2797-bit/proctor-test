@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="ru">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Вход проверяющего</title><link rel="stylesheet" href="/static/style.css"></head>
+<body>
+<div class="top"><b>Тестирование с наблюдением — проверяющий</b></div>
+<div class="wrap" style="max-width:420px">
+  <form class="card" method="post">
+    <h2>Вход</h2>
+    <label>Пароль проверяющего</label>
+    <input type="password" name="password" autofocus>
+    {% if error %}<div class="err">{{ error }}</div>{% endif %}
+    <p><button>Войти</button></p>
+  </form>
+</div>
+</body>
+</html>
