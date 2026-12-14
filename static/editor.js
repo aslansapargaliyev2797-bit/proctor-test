@@ -20,6 +20,8 @@ async function load() {
   C = d.config;
   $('tName').value = d.name;
   $('reloadLimit').value = C.reload_limit ?? 2;
+  $('coef').value = C.rating_coef ?? 1;
+  $('shuffle').checked = C.shuffle !== false;
   setDirty(false);
   renderHead();
   render();
@@ -48,6 +50,8 @@ window.addEventListener('beforeunload', (e) => { if (dirty) { e.preventDefault()
 async function save(mode) {
   $('topErr').innerHTML = '';
   C.reload_limit = +$('reloadLimit').value || 0;
+  C.rating_coef = $('coef').value === '' ? 1 : +$('coef').value;
+  C.shuffle = $('shuffle').checked;
   const r = await fetch(`/admin/api/test/${TID}/config`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ name: $('tName').value, config: C, mode }),
@@ -77,6 +81,8 @@ $('bDraft').onclick = () => save('draft');
 $('bPublish').onclick = () => save('publish');
 $('tName').oninput = () => setDirty(true);
 $('reloadLimit').oninput = () => setDirty(true);
+$('coef').oninput = () => setDirty(true);
+$('shuffle').onchange = () => setDirty(true);
 
 $('bPreview').onclick = async () => {
   if (dirty && !(await save(T.status === 'published' ? 'publish' : 'draft'))) return;

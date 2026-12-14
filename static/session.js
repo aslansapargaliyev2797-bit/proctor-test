@@ -43,6 +43,7 @@ function show(d) {
   $('bUnblock').classList.toggle('hidden', !d.blocked);
   $('bFinish').classList.toggle('hidden', d.status === 'done');
   $('bDelete').classList.toggle('hidden', d.status !== 'done' && examineeHere);
+  $('bAnnul').textContent = d.annulled ? 'Отменить аннулирование' : 'Аннулировать результат';
 
   // ситуационные задания
   if (!d.situation.length) {
@@ -104,6 +105,16 @@ $('bFinish').onclick = () => confirmModal('<p>Завершить тест дос
 
 $('bDelete').onclick = () => confirmModal('<p>Удалить запись этого работника вместе с ответами и снимками? Это нельзя отменить.</p>',
   async () => { const j = await post({ action: 'delete' }); location.href = j.test_id ? '/admin/test/' + j.test_id : '/admin'; }, 'Удалить', true);
+
+$('bAnnul').onclick = () => {
+  if (D.annulled) {
+    confirmModal('<p>Отменить аннулирование? Результат снова пойдёт в рейтинг.</p>',
+      async () => { try { show(await post({ action: 'unannul' })); } catch (e) { msg('actMsg', e.message); } }, 'Отменить аннулирование');
+    return;
+  }
+  confirmModal('<p>Аннулировать результат? В рейтинг пойдёт 0 очков за этот тест. Ответы и журнал сохранятся, решение можно отменить.</p><label>Причина (попадёт в журнал)</label><input type="text" id="annulReason">',
+    async () => { try { show(await post({ action: 'annul', comment: $('annulReason') ? $('annulReason').value : '' })); } catch (e) { msg('actMsg', e.message); } }, 'Аннулировать', true);
+};
 
 $('bGrade').onclick = async () => {
   const grades = [...document.querySelectorAll('[data-gq]')].map((inp) => ({ stage: +inp.dataset.gs, qid: inp.dataset.gq, score: inp.value }));

@@ -3,6 +3,8 @@
 Запуск:  python app.py      (порт 5000, пароль проверяющего — переменная ADMIN_PASSWORD, по умолчанию admin)
 """
 import base64
+import copy
+import random
 import json
 import os
 import re
@@ -20,7 +22,7 @@ from flask import (Flask, abort, jsonify, redirect, render_template, request,
 from flask_sock import Sock
 
 import excel_io
-import protocol
+import rating
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.path.join(BASE, "data")
@@ -87,7 +89,11 @@ def init_db():
         CREATE TABLE IF NOT EXISTS events(
             id INTEGER PRIMARY KEY AUTOINCREMENT, session_id INTEGER, ts REAL, kind TEXT, text TEXT,
             source TEXT, comment TEXT, cam_file TEXT, screen_file TEXT, snap_deleted INTEGER DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS branch_staff(year INTEGER, branch TEXT, staff INTEGER, PRIMARY KEY(year, branch));
         """)
+        cols = [r["name"] for r in CON.execute("PRAGMA table_info(sessions)")]
+        if "annulled" not in cols:
+            CON.execute("ALTER TABLE sessions ADD COLUMN annulled INTEGER DEFAULT 0")
         CON.commit()
 
 
@@ -126,7 +132,9 @@ def _num(v, default, lo, hi):
 
 def normalize_config(cfg):
     """Привести конфигурацию из редактора к единому виду (без проверки полноты)."""
-    out = {"reload_limit": int(_num(cfg.get("reload_limit", 2), 2, 0, 50)), "stages": []}
+    out = {"reload_limit": int(_num(cfg.get("reload_limit", 2), 2, 0, 50)),
+           "rating_coef": round(_num(cfg.get("rating_coef", 1), 1.0, 0.0, 10.0), 2),
+           "shuffle": bool(cfg.get("shuffle", True)), "stages": []}
     for st in (cfg.get("stages") or [])[:20]:
         t = st.get("type") if st.get("type") in STAGE_TYPES else "choice"
         stage = {"id": str(st.get("id") or new_id("st")), "type": t,
@@ -183,6 +191,21 @@ def validate_config(cfg):
     return errs
 
 
+def shuffle_config(cfg):
+    """Перемешать порядок вопросов и вариантов ответа (для каждого работника свой порядок)."""
+    cfg = copy.deepcopy(cfg)
+    for st in cfg["stages"]:
+        if st["type"] == "situation":
+            continue
+        random.shuffle(st["items"])
+        for it in st["items"]:
+            perm = list(range(len(it["options"])))
+            random.shuffle(perm)
+            it["options"] = [it["options"][p] for p in perm]
+            it["correct"] = sorted(perm.index(c) for c in it["correct"])
+    return cfg
+
+
 def demo_config():
     return normalize_config(excel_io.import_workbook(DEMO_QUESTIONS, new_id))
 
@@ -222,8 +245,25 @@ def session_scores(s):
 
 
 # ---------------------------------------------------------------- картинки
+IMG_MAGIC = {b"\xff\xd8\xff": "jpg", b"\x89PNG": "png", b"GIF8": "gif", b"RIFF": "webp"}
+
+
 def save_image(fileobj):
-    from PIL import Image, ImageOps
+    """Сохранить картинку вопроса. С библиотекой Pillow — уменьшить до 1600 px и сжать в JPG,
+    без неё — сохранить как есть (лишь бы это была картинка)."""
+    try:
+        from PIL import Image, ImageOps
+    except ImportError:
+        raw = fileobj.read()
+        ext = next((e for m, e in IMG_MAGIC.items() if raw.startswith(m)), None)
+        if not ext:
+            raise ValueError("Это не картинка. Подойдут JPG и PNG.")
+        if len(raw) > 8 * 1024 * 1024:
+            raise ValueError("Картинка больше 8 МБ — уменьшите её перед загрузкой.")
+        name = f"{uuid.uuid4().hex}.{ext}"
+        with open(os.path.join(IMAGES, name), "wb") as f:
+            f.write(raw)
+        return "/media/" + name
     try:
         im = Image.open(fileobj)
         im = ImageOps.exif_transpose(im)
@@ -243,7 +283,7 @@ def save_image(fileobj):
     return "/media/" + name
 
 
-MEDIA_RE = re.compile(r"/media/([0-9a-f]{32}\.jpg)")
+MEDIA_RE = re.compile(r"/media/([0-9a-f]{32}\.(?:jpg|png|gif|webp))")
 
 
 def gc_images(min_age=7200):
@@ -265,7 +305,7 @@ def gc_images(min_age=7200):
 
 @app.route("/media/<name>")
 def media(name):
-    if not re.fullmatch(r"[0-9a-f]{32}\.jpg", name):
+    if not re.fullmatch(r"[0-9a-f]{32}\.(?:jpg|png|gif|webp)", name):
         abort(404)
     return send_from_directory(IMAGES, name, max_age=86400)
 
@@ -494,6 +534,10 @@ def public_state(s):
             out["answers"] = ans
     elif s["status"] == "done":
         out["result"] = session_scores(s)
+        try:
+            out["rating"] = my_rating(s)
+        except Exception:  # рейтинг — дополнительная информация, тест от него не зависит
+            out["rating"] = None
     return out
 
 
@@ -516,10 +560,13 @@ def session_brief(s):
             "scores": scores, "total": total, "total_max": total_max,
             "ungraded": s["status"] == "done" and any(not x["graded"] for x in scores),
             "violations": len(ev), "last_violation": ev[0]["ts"] if ev else None, "remaining": remaining_of(s),
-            "reload_count": s["reload_count"], "reload_limit": cfg["reload_limit"]}
+            "reload_count": s["reload_count"], "reload_limit": cfg["reload_limit"],
+            "annulled": bool(s["annulled"])}
 
 
 def status_text(b):
+    if b.get("annulled"):
+        return "Результат аннулирован"
     if b["status"] == "setup":
         return "Включает камеру и экран"
     if b["status"] == "done":
@@ -563,9 +610,12 @@ def api_register(ttoken):
     if not data.get("consent"):
         return jsonify(error="Нужно согласие на обработку персональных данных"), 400
     token = secrets.token_urlsafe(9)
+    cfg = json.loads(t["config_json"])
+    if cfg.get("shuffle", True):
+        cfg = shuffle_config(cfg)
     sid = exe("INSERT INTO sessions(token, test_id, fio, branch, position, created_at, config_json, consent_at) "
               "VALUES(?,?,?,?,?,?,?,?)", (token, t["id"], fio[:150], branch[:100], position[:150], now(),
-                                          t["config_json"], now()))
+                                          json.dumps(cfg, ensure_ascii=False), now()))
     add_event(sid, "stage", "Работник зарегистрировался и дал согласие на обработку персональных данных",
               source="system")
     return jsonify(token=token)
@@ -1079,6 +1129,12 @@ def admin_action(sid):
             (now(), sid))
         add_event(sid, "stage", "Проверяющий досрочно завершил тест", source="examiner",
                   comment=(data.get("comment") or "")[:500])
+    elif act in ("annul", "unannul"):
+        exe("UPDATE sessions SET annulled=? WHERE id=?", (1 if act == "annul" else 0, sid))
+        add_event(sid, "manual" if act == "annul" else "info",
+                  "Результат аннулирован проверяющим (0 очков в рейтинг)" if act == "annul"
+                  else "Аннулирование результата отменено", source="examiner",
+                  comment=(data.get("comment") or "")[:500])
     elif act == "delete":
         delete_sessions("id=?", (sid,))
         broadcast(sid, "examiner", {"type": "update", "sid": sid})
@@ -1094,6 +1150,112 @@ def admin_action(sid):
 @admin_required
 def admin_snap(sid, name):
     return send_from_directory(os.path.join(SNAPS, str(sid)), name)
+
+
+# ---------------------------------------------------------------- рейтинг
+RATING_BRANCHES = [b for b in BRANCHES if b not in rating.EXCLUDED_BRANCHES]
+
+
+def rating_inputs():
+    tests = {}
+    for t in qa("SELECT id, name, config_json FROM tests WHERE status='published'"):
+        cfg = json.loads(t["config_json"])
+        tests[t["id"]] = {"name": t["name"], "coef": float(cfg.get("rating_coef", 1))}
+    attempts = []
+    for s in qa("SELECT * FROM sessions WHERE preview=0 AND (status='done' OR annulled=1)"):
+        if s["test_id"] not in tests:
+            continue
+        scores, total, total_max = session_scores(s)
+        attempts.append({"session_id": s["id"], "test_id": s["test_id"], "fio": s["fio"], "branch": s["branch"],
+                         "ts": s["created_at"], "pct": (total / total_max * 100) if total_max else 0.0,
+                         "coef": tests[s["test_id"]]["coef"], "annulled": bool(s["annulled"]),
+                         "provisional": any(not x["graded"] for x in scores)})
+    return attempts, tests
+
+
+def staff_for(year):
+    return {r["branch"]: r["staff"] for r in qa("SELECT branch, staff FROM branch_staff WHERE year=?", (year,))}
+
+
+def rating_years():
+    ys = {datetime.now().year}
+    for r in qa("SELECT created_at FROM sessions WHERE preview=0"):
+        ys.add(datetime.fromtimestamp(r["created_at"]).year)
+    return sorted(ys, reverse=True)
+
+
+def rating_for(year):
+    attempts, tests = rating_inputs()
+    return rating.compute(attempts, staff_for(year), tests, year), attempts
+
+
+def my_rating(s):
+    """Что показать работнику после теста: очки в рейтинг и места."""
+    if s["preview"]:
+        return None
+    year = datetime.fromtimestamp(s["created_at"]).year
+    data, attempts = rating_for(year)
+    t = next((x for x in data["tests"] if x["id"] == s["test_id"]), None)
+    coef = json.loads(test_by_id(s["test_id"])["config_json"]).get("rating_coef", 1) if s["test_id"] else 0
+    if not coef:
+        return {"counted": False, "reason": "Этот тест не учитывается в рейтинге."}
+    key = rating.person_key(s["fio"], s["branch"])
+    firsts = {(a["test_id"], rating.person_key(a["fio"], a["branch"])): a
+              for a in sorted(attempts, key=lambda a: a["ts"], reverse=True)}
+    first = firsts.get((s["test_id"], key))
+    if first and first["session_id"] != s["id"]:
+        return {"counted": False, "reason": "В рейтинг засчитывается только первая попытка по тесту."}
+    me = next((r for r in data["personal"] if r["key"] == key), None)
+    br = next((r for r in data["league"] if r["branch"] == s["branch"]), None)
+    scores, total, total_max = session_scores(s)
+    pts = 0.0 if s["annulled"] else round((total / total_max * 100 if total_max else 0) * float(coef), 2)
+    return {"counted": True, "points": pts, "coef": coef, "provisional": any(not x["graded"] for x in scores),
+            "place": me["place"] if me else None, "people": len(data["personal"]),
+            "branch_place": br["place"] if br else None, "branches": sum(1 for r in data["league"] if r["place"]),
+            "year": year, "test_listed": bool(t)}
+
+
+@app.route("/rating")
+def rating_page():
+    return render_template("rating.html", years=rating_years())
+
+
+@app.get("/api/rating")
+def api_rating():
+    year = request.args.get("year", type=int) or datetime.now().year
+    data, _ = rating_for(year)
+    for r in data["personal"] + data["breakthrough"]:
+        r.pop("key", None)
+    data["personal"] = data["personal"][:10]
+    data["breakthrough"] = data["breakthrough"][:10]
+    data["updated"] = datetime.now().strftime("%d.%m.%Y %H:%M")
+    return jsonify(data)
+
+
+@app.route("/admin/rating")
+@admin_required
+def admin_rating_page():
+    return render_template("staff.html", years=rating_years(), branches=RATING_BRANCHES)
+
+
+@app.get("/admin/api/staff")
+@admin_required
+def admin_get_staff():
+    year = request.args.get("year", type=int) or datetime.now().year
+    return jsonify(year=year, staff=staff_for(year), base=public_base())
+
+
+@app.post("/admin/api/staff")
+@admin_required
+def admin_save_staff():
+    data = request.get_json(force=True)
+    year = int(data.get("year") or datetime.now().year)
+    for b, n in (data.get("staff") or {}).items():
+        if b not in RATING_BRANCHES:
+            continue
+        n = int(_num(n, 0, 0, 10000)) if str(n).strip() != "" else 0
+        exe("INSERT OR REPLACE INTO branch_staff VALUES(?,?,?)", (year, b, n))
+    return jsonify(ok=True)
 
 
 # ---------------------------------------------------------------- выгрузки
@@ -1137,6 +1299,12 @@ def admin_export():
 @admin_required
 def admin_protocol(tid):
     t = test_by_id(tid)
+    try:
+        import protocol
+    except ImportError:
+        return ("<p style='font:16px sans-serif;padding:20px'>Протокол недоступен: не установлена библиотека "
+                "python-docx. Выполните в терминале <b>pip install -r requirements.txt</b> и перезапустите "
+                "приложение.</p>", 503)
     bio = protocol.build(COMPANY, t["name"], json.loads(t["config_json"]), collect_results(tid))
     return send_file(bio, as_attachment=True, download_name=f"protokol_test_{tid}_{datetime.now():%Y%m%d}.docx")
 

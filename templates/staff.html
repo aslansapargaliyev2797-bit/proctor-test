@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="ru">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Рейтинг — штат филиалов</title><link rel="stylesheet" href="/static/style.css"></head>
+<body>
+<div class="top"><a href="/admin">← Все тесты</a><b>Рейтинг: штат служб ПК, ОТиОС</b><span class="sp"></span><a href="/rating" target="_blank">Открыть дашборд рейтинга →</a></div>
+<div class="wrap" style="max-width:820px">
+  <div class="card">
+    <h3>Ссылка на дашборд для всех (без пароля)</h3>
+    <div class="row" style="align-items:center"><div class="mono" id="link" style="flex:3 1 300px"></div>
+      <div style="flex:0 0 auto"><button class="sec small" id="bCopy">Скопировать</button></div></div>
+    <p class="muted">На дашборде — лига филиалов, личный топ-10 и «Прорыв года». ФИО показываются сокращённо.</p>
+  </div>
+  <div class="card">
+    <div class="row" style="align-items:flex-end">
+      <div style="flex:3 1 300px"><h2 style="margin:0">Штатная численность служб</h2>
+        <div class="muted">Нужна для охвата: тест засчитывается филиалу в лиге, если его сдали не меньше 70% штата. Пустое или 0 — филиал не участвует в лиге.</div></div>
+      <div style="flex:0 0 120px"><label>Год</label><select id="year">{% for y in years %}<option>{{ y }}</option>{% endfor %}</select></div>
+    </div>
+    <table style="margin-top:12px">
+      <thead><tr><th>Филиал</th><th style="width:180px">Человек в службе</th><th>Нужно для допуска (70%)</th></tr></thead>
+      <tbody>{% for b in branches %}
+        <tr><td>{{ b }}</td><td><input type="number" min="0" max="10000" data-b="{{ b }}"></td><td class="muted" data-need="{{ b }}"></td></tr>
+      {% endfor %}</tbody>
+    </table>
+    <p><button id="bSave">Сохранить</button> <span id="msg"></span></p>
+  </div>
+</div>
+<script>
+'use strict';
+const $ = (id) => document.getElementById(id);
+function need() {
+  document.querySelectorAll('[data-b]').forEach((i) => {
+    const n = +i.value || 0;
+    document.querySelector(`[data-need="${CSS.escape(i.dataset.b)}"]`).textContent = n ? `не меньше ${Math.ceil(n * 0.7 - 1e-9)} чел.` : '';
+  });
+}
+async function load() {
+  const d = await (await fetch('/admin/api/staff?year=' + $('year').value)).json();
+  document.querySelectorAll('[data-b]').forEach((i) => { i.value = d.staff[i.dataset.b] || ''; });
+  $('link').textContent = (d.base || location.origin) + '/rating';
+  need();
+}
+document.querySelectorAll('[data-b]').forEach((i) => { i.oninput = need; });
+$('year').onchange = load;
+$('bSave').onclick = async () => {
+  const staff = {};
+  document.querySelectorAll('[data-b]').forEach((i) => { staff[i.dataset.b] = i.value; });
+  const r = await fetch('/admin/api/staff', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ year: +$('year').value, staff }) });
+  $('msg').innerHTML = r.ok ? '<span class="okmsg">Сохранено</span>' : '<span class="err">Ошибка</span>';
+};
+$('bCopy').onclick = () => navigator.clipboard.writeText($('link').textContent).then(() => { $('msg').innerHTML = '<span class="okmsg">Ссылка скопирована</span>'; });
+load();
+</script>
+</body>
+</html>

@@ -303,6 +303,7 @@ function render() {
     app.innerHTML = stepper(S.stages.length) + `<div class="card"><h2>Тестирование завершено</h2>
       <table>${scores.map((x, k) => `<tr><td>Этап ${k + 1} «${esc(x.title)}»</td><td><b>${x.type === 'situation' && !x.graded ? 'оценивается проверяющим' : fmtNum(x.score) + ' из ' + fmtNum(x.max)}</b></td></tr>`).join('')}
       <tr><td><b>Итого</b></td><td><b>${fmtNum(total)} из ${fmtNum(max)}</b>${scores.some((x) => !x.graded) ? ' <span class="muted">(без неоценённых заданий)</span>' : ''}</td></tr></table>
+      ${ratingHtml(S.rating)}
       <p class="muted" style="margin-top:12px">${S.preview ? 'Это был просмотр — результат никуда не записан. Вкладку можно закрыть.' : 'Можно закрыть страницу и выйти из полноэкранного режима.'}</p></div>`;
     monitoring = false;
     try { if (window.TEST_TOKEN && !S.preview) localStorage.removeItem('ica_test_' + window.TEST_TOKEN); } catch (e) { /* */ }
@@ -310,6 +311,17 @@ function render() {
     $('selfCam').classList.add('hidden');
     if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
   }
+}
+
+function ratingHtml(r) {
+  if (!r) return '';
+  if (!r.counted) return `<p class="muted" style="margin-top:12px">${esc(r.reason)}</p>`;
+  return `<div class="card" style="background:#f3f8fd;margin:14px 0 0">
+    <h3>🏆 Рейтинг ${r.year} года</h3>
+    <p style="margin:4px 0"><b>+${fmtNum(r.points)} очков</b> в рейтинг${+r.coef !== 1 ? ` (коэффициент теста ${fmtNum(+r.coef)})` : ''}${r.provisional ? ' — предварительно, ситуационные задания ещё оценит проверяющий' : ''}.</p>
+    ${r.place ? `<p style="margin:4px 0">Вы на <b>${r.place}-м месте</b> в личном зачёте из ${r.people}.</p>` : ''}
+    ${r.branch_place ? `<p style="margin:4px 0">Ваш филиал — на <b>${r.branch_place}-м месте</b> в лиге филиалов.</p>` : ''}
+    <p style="margin:4px 0"><a href="/rating" target="_blank">Посмотреть весь рейтинг →</a></p></div>`;
 }
 
 function timerHtml() { return '<span class="timer" id="tm"></span>'; }
