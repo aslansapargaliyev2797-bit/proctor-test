@@ -8,61 +8,85 @@
 <div class="wrap">
   <div class="muted" id="pub" style="margin-bottom:10px"></div>
   <div class="card">
-    <h2>Тесты</h2>
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:10px">
+      <h2 style="margin:0">Тесты</h2>
+      <button id="bNew">+ Новый тест</button>
+    </div>
     <table>
-      <thead><tr><th>Тест</th><th>Создан</th><th>Регистрация</th><th>Участников</th><th>Сейчас онлайн</th><th>Завершили</th><th>Вопросов (этапы 1/2/3)</th><th></th></tr></thead>
-      <tbody id="list"><tr><td colspan="8" class="muted">Загрузка…</td></tr></tbody>
+      <thead><tr><th>Тест</th><th>Этапы (вопросов)</th><th>Состояние</th><th>Участников</th><th>Онлайн</th><th>Завершили</th><th></th></tr></thead>
+      <tbody id="list"><tr><td colspan="7" class="muted">Загрузка…</td></tr></tbody>
     </table>
   </div>
-
-  <form class="card" id="createForm">
-    <h2>Новый тест</h2>
-    <div class="row">
-      <div style="flex:2 1 320px"><label>Название теста *</label><input type="text" name="name" placeholder="например: Охрана труда — операторы КС"></div>
-      <div><label>Минут на этап 1</label><input type="number" name="stage1_minutes" value="20" min="1" max="240"></div>
-      <div><label>Секунд на вопрос блица</label><input type="number" name="blitz_seconds" value="15" min="3" max="300"></div>
-      <div><label>Лимит обновлений страницы (0 — без лимита)</label><input type="number" name="reload_limit" value="2" min="0" max="50"></div>
-    </div>
-    <div class="row" style="margin-top:12px;align-items:center">
-      <div style="flex:2 1 320px"><label>Вопросы (Excel). Если не выбрать файл — будут демо-вопросы</label><input type="file" name="file" accept=".xlsx"></div>
-      <div style="flex:0 0 auto"><a class="btn sec small" href="/admin/questions-template.xlsx">Скачать шаблон вопросов</a></div>
-      <div style="flex:0 0 auto"><button type="submit">Создать тест и получить ссылку</button></div>
-    </div>
-    <p class="muted">Шаблон — как в пилоте: листы QUESTIONS_STAGE1, QUESTIONS_STAGE2, QUESTIONS_STAGE3. Для картинок этапа 2 укажите ссылку на изображение (например, raw-ссылку с GitHub).</p>
-    <div id="createMsg"></div>
-  </form>
 </div>
+<div class="modal-bg hidden" id="modal"><div class="card" id="modalBody"></div></div>
 <script>
 'use strict';
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+let D = null;
+async function post(url, body) {
+  const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error || ('Ошибка ' + r.status));
+  return j;
+}
+function modal(html) { $('modalBody').innerHTML = html; $('modal').classList.remove('hidden'); }
+function closeModal() { $('modal').classList.add('hidden'); }
+
 async function load() {
   const r = await fetch('/admin/api/tests');
   if (r.status === 401) { location.href = '/admin/login'; return; }
-  const d = await r.json();
-  $('pub').innerHTML = d.base ? `Публичный адрес (открывается без входа в GitHub): <a href="${esc(d.base)}/admin">${esc(d.base)}/admin</a>` : '';
-  $('list').innerHTML = d.tests.length ? d.tests.map((t) => `<tr>
-      <td><b>${esc(t.name)}</b></td><td class="muted">${esc(t.created)}</td>
-      <td>${t.is_open ? '<span class="badge ok">открыта</span>' : '<span class="badge">закрыта</span>'}</td>
+  D = await r.json();
+  $('pub').innerHTML = D.base ? `Публичный адрес (открывается без входа в GitHub): <a href="${esc(D.base)}/admin">${esc(D.base)}/admin</a>` : '';
+  $('list').innerHTML = D.tests.length ? D.tests.map((t) => {
+    const state = t.status === 'draft' ? '<span class="badge warn">черновик</span>'
+      : t.is_open ? '<span class="badge ok">регистрация открыта</span>' : '<span class="badge">регистрация закрыта</span>';
+    const main = t.status === 'draft' ? `<a class="btn small" href="/admin/edit/${t.id}">Продолжить создание</a>`
+      : `<a class="btn small" href="/admin/test/${t.id}">Открыть</a> <button class="sec small" data-link="${esc((D.base || location.origin) + t.link)}">Ссылка</button>`;
+    return `<tr><td><b>${esc(t.name)}</b><div class="muted">${esc(t.created)}</div></td>
+      <td class="muted">${t.stages.length ? t.stages.map(esc).join('<br>') : '—'}</td><td>${state}</td>
       <td>${t.total}</td><td>${t.online ? `<span class="dot on"></span>${t.online}` : '0'}</td><td>${t.done}</td>
-      <td>${t.counts[1]} / ${t.counts[2]} / ${t.counts[3]}</td>
-      <td style="white-space:nowrap"><a class="btn small" href="/admin/test/${t.id}">Открыть</a>
-        <button class="sec small" data-link="${esc((d.base || location.origin) + t.link)}">Ссылка для работников</button></td></tr>`).join('')
-    : '<tr><td colspan="8" class="muted">Тестов пока нет. Создайте первый ниже.</td></tr>';
+      <td style="white-space:nowrap">${main}
+        <button class="sec small" data-copy="${t.id}">Копировать</button>
+        <button class="sec small" data-del="${t.id}">Удалить</button></td></tr>`;
+  }).join('') : '<tr><td colspan="7" class="muted">Тестов пока нет. Нажмите «+ Новый тест».</td></tr>';
   document.querySelectorAll('[data-link]').forEach((b) => {
-    b.onclick = () => navigator.clipboard.writeText(b.dataset.link).then(() => { b.textContent = 'Скопировано'; setTimeout(() => { b.textContent = 'Ссылка для работников'; }, 1500); });
+    b.onclick = () => navigator.clipboard.writeText(b.dataset.link).then(() => { b.textContent = 'Скопировано'; setTimeout(() => { b.textContent = 'Ссылка'; }, 1500); });
   });
+  document.querySelectorAll('[data-copy]').forEach((b) => {
+    b.onclick = async () => { const j = await post(`/admin/api/test/${b.dataset.copy}/copy`); location.href = `/admin/edit/${j.id}`; };
+  });
+  document.querySelectorAll('[data-del]').forEach((b) => { b.onclick = () => askDelete(D.tests.find((t) => t.id === +b.dataset.del)); });
 }
-$('createForm').onsubmit = async (e) => {
-  e.preventDefault();
-  $('createMsg').innerHTML = '';
-  const r = await fetch('/admin/api/tests', { method: 'POST', body: new FormData($('createForm')) });
-  const j = await r.json().catch(() => ({}));
-  if (!r.ok) { $('createMsg').innerHTML = `<div class="err">${esc(j.error || r.status)}</div>`; return; }
-  location.href = '/admin/test/' + j.id;
+
+function askDelete(t) {
+  const withPeople = t.total > 0;
+  modal(`<h2>Удалить тест?</h2><p><b>${esc(t.name)}</b></p>
+    ${withPeople ? `<p>Вместе с тестом будут удалены <b>${t.total}</b> участников: их ответы, баллы, журнал и снимки нарушений. Это нельзя отменить.</p>
+      <label>Чтобы подтвердить, впишите название теста</label><input type="text" id="delName">` : '<p>Участников в тесте нет.</p>'}
+    <div id="delErr"></div>
+    <p class="row"><button class="bad" id="mYes" style="flex:0 0 auto">Удалить</button><button class="sec" id="mNo" style="flex:0 0 auto">Отмена</button></p>`);
+  $('mNo').onclick = closeModal;
+  $('mYes').onclick = async () => {
+    try { await post(`/admin/api/test/${t.id}/delete`, { confirm: withPeople ? $('delName').value : '' }); closeModal(); load(); }
+    catch (e) { $('delErr').innerHTML = `<div class="err">${esc(e.message)}</div>`; }
+  };
+}
+
+$('bNew').onclick = () => {
+  modal(`<h2>Новый тест</h2><p>С чего начать?</p>
+    <p><button id="tEmpty" style="width:100%;justify-content:flex-start">Пустой тест — добавлю этапы и вопросы сам</button></p>
+    <p><button class="sec" id="tPilot" style="width:100%;justify-content:flex-start">По образцу пилота — 3 этапа с демо-вопросами, поправлю под себя</button></p>
+    <p class="muted">Excel с вопросами можно будет загрузить в конструкторе.</p>
+    <p><button class="sec small" id="mNo">Отмена</button></p>`);
+  $('mNo').onclick = closeModal;
+  const create = async (template) => { const j = await post('/admin/api/tests', { template }); location.href = `/admin/edit/${j.id}`; };
+  $('tEmpty').onclick = () => create('empty');
+  $('tPilot').onclick = () => create('pilot');
 };
+
 load();
-setInterval(load, 5000);
+setInterval(() => { if ($('modal').classList.contains('hidden')) load(); }, 5000);
 </script>
 </body>
 </html>

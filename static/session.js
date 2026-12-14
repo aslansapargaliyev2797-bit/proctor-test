@@ -2,10 +2,10 @@
 const SID = window.SID;
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const STAGES = { 1: 'Классический тест', 2: 'Ситуационный тест', 3: 'Блиц' };
 const KIND = { violation: ['Нарушение', 'bad'], manual: ['Зафиксировано вами', 'bad'], reload: ['Обновление страницы', 'warn'], stage: ['Ход теста', ''], info: ['Информация', ''] };
+const fmtNum = (x) => (Number.isInteger(x) ? String(x) : String(+(+x).toFixed(2)).replace('.', ','));
 
-let D = null, endAt = null, s2Filled = false, examineeHere = false;
+let D = null, endAt = null, gradeFilled = false, gradeDirty = false, examineeHere = false, viewer = null;
 
 async function post(body) {
   const r = await fetch(`/admin/api/session/${SID}/action`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
@@ -17,104 +17,107 @@ async function post(body) {
 async function load() {
   const r = await fetch(`/admin/api/session/${SID}`);
   if (r.status === 401) { location.href = '/admin/login'; return; }
-  if (r.status === 404) { document.body.innerHTML = '<div class="wrap"><div class="card">Тест удалён. <a href="/admin">К списку</a></div></div>'; return; }
+  if (r.status === 404) { document.body.innerHTML = '<div class="wrap"><div class="card">Запись удалена. <a href="/admin">К списку тестов</a></div></div>'; return; }
   show(await r.json());
 }
-
-function fmtTime(ts) { return new Date(ts * 1000).toLocaleTimeString('ru-RU'); }
+const fmtTime = (ts) => new Date(ts * 1000).toLocaleTimeString('ru-RU');
 
 function show(d) {
   D = d;
   $('hFio').textContent = `${d.fio}${d.branch ? ' — ' + d.branch : ''}${d.position ? ', ' + d.position : ''}`;
-  let cls = d.status === 'done' ? 'ok' : d.blocked ? 'bad' : d.paused && /^(stage|wait)/.test(d.status) ? 'warn' : 'ok';
-  let txt = d.status_name;
-  if (d.blocked) txt += ' — ЗАБЛОКИРОВАН (лимит обновлений)';
-  else if (d.paused && /^(stage|wait)/.test(d.status)) txt += ' — пауза: ' + (d.pause_name || '');
-  $('hStatus').innerHTML = `<span class="dot ${examineeHere ? 'on' : ''}"></span><span class="badge ${cls}">${esc(txt)}</span>`;
   if (d.test) { $('back').href = '/admin/test/' + d.test.id; $('back').textContent = '← ' + d.test.name; }
-  endAt = d.remaining_now != null ? performance.now() + d.remaining_now * 1000 : null;
-  $('sS1').textContent = `${d.s1[0]} / ${d.s1[1]}` + (d.status === 'stage1' ? ` (отвечено ${d.answered[1]})` : '');
-  $('sS2').textContent = d.stage2_score == null ? '—' : `${d.stage2_score} / 10`;
-  $('sS3').textContent = `${d.s3[0]} / ${d.s3[1]}` + (d.status === 'stage3' ? ` (вопрос ${d.blitz_index + 1})` : '');
+  const cls = d.status === 'done' ? 'ok' : d.blocked ? 'bad' : d.paused && d.status !== 'setup' ? 'warn' : 'ok';
+  let txt = d.status_text;
+  if (d.blocked) txt += ' — ЗАБЛОКИРОВАН (лимит обновлений)';
+  else if (d.paused && d.status !== 'setup' && d.status !== 'done') txt += ' — пауза: ' + (d.pause_name || '');
+  $('hStatus').innerHTML = `<span class="dot ${examineeHere ? 'on' : ''}"></span><span class="badge ${cls}">${esc(txt)}</span>`;
+  endAt = d.remaining != null ? performance.now() + d.remaining * 1000 : null;
+  $('sScores').innerHTML = d.scores.map((x, i) => `<div><span class="muted">Этап ${i + 1}</span><b title="${esc(x.title)}">${x.type === 'situation' && !x.graded ? (d.status === 'done' ? 'оценить' : '—') : fmtNum(x.score)} / ${fmtNum(x.max)}</b></div>`).join('');
+  $('sTotal').textContent = `${fmtNum(d.total)} / ${fmtNum(d.total_max)}`;
   $('sV').textContent = d.violations;
   $('sR').textContent = d.reload_count + (d.reload_limit ? ` из ${d.reload_limit}` : '');
 
-  const m = /^wait(\d)$/.exec(d.status);
   const bs = $('bStart');
-  if (m) { bs.textContent = `Начать этап ${m[1]} «${STAGES[m[1]]}»`; bs.dataset.stage = m[1]; bs.classList.remove('hidden'); }
+  if (d.status === 'wait') { bs.textContent = `Начать этап ${d.stage_index + 1} «${d.stage_title}»`; bs.dataset.stage = d.stage_index; bs.classList.remove('hidden'); }
   else bs.classList.add('hidden');
   $('bUnblock').classList.toggle('hidden', !d.blocked);
   $('bFinish').classList.toggle('hidden', d.status === 'done');
   $('bDelete').classList.toggle('hidden', d.status !== 'done' && examineeHere);
 
-  $('s2').innerHTML = d.stage2.map((q, i) => `<div style="margin-bottom:14px"><h3>Задание ${i + 1}</h3>
-      <div style="display:flex;gap:10px">${q.image ? `<a href="${esc(q.image)}" target="_blank"><img src="${esc(q.image)}" style="width:140px;border-radius:6px"></a>` : ''}
-      <div class="muted">${esc(q.text)}</div></div>` +
-    ['Нарушения', 'Действия', 'Организация работ'].map((k) => `<div style="margin-top:6px"><b>${k}:</b> ${q.answer[k] ? esc(q.answer[k]).replace(/\n/g, '<br>') : '<span class="muted">нет ответа</span>'}</div>`).join('') +
-    '</div>').join('');
-  if (!s2Filled) { $('s2score').value = d.stage2_score ?? ''; $('s2comment').value = d.stage2_comment || ''; s2Filled = true; }
+  // ситуационные задания
+  if (!d.situation.length) {
+    $('s2').innerHTML = '<p class="muted">В этом тесте нет ситуационных заданий.</p>';
+    $('gradeRow').classList.add('hidden');
+  } else if (!gradeDirty) {
+    $('gradeRow').classList.remove('hidden');
+    $('s2').innerHTML = d.situation.map((st) => `<h3 style="margin-top:6px">Этап ${st.stage + 1}. ${esc(st.title)}</h3>` + st.items.map((q, i) => `
+      <div class="item"><div style="display:flex;gap:10px">${q.image ? `<a href="${esc(q.image)}" target="_blank"><img src="${esc(q.image)}" style="width:150px;border-radius:6px"></a>` : ''}
+        <div><b>Задание ${i + 1}.</b> <span class="muted">${esc(q.text)}</span></div></div>` +
+      st.fields.map((k) => `<div style="margin-top:6px"><b>${esc(k)}:</b> ${q.answer[k] ? esc(q.answer[k]).replace(/\n/g, '<br>') : '<span class="muted">нет ответа</span>'}</div>`).join('') +
+      `<div class="row" style="margin-top:8px;align-items:center"><div style="flex:0 0 200px"><label>Балл (0–${fmtNum(q.max)})</label>
+        <input type="number" min="0" max="${q.max}" step="0.5" data-gs="${st.stage}" data-gq="${esc(q.id)}" value="${q.score ?? ''}"></div></div></div>`).join('')).join('');
+    document.querySelectorAll('[data-gq]').forEach((inp) => { inp.oninput = () => { gradeDirty = true; }; });
+  }
+  if (!gradeFilled) { $('gComment').value = d.grade_comment || ''; gradeFilled = true; }
 
   $('events').innerHTML = d.events.map((e) => {
     const [name, c] = KIND[e.kind] || [e.kind, ''];
     const imgs = ['cam_file', 'screen_file'].filter((k) => e[k]).map((k) => `<a href="/admin/snap/${SID}/${e[k]}" target="_blank"><img src="/admin/snap/${SID}/${e[k]}" title="${k === 'cam_file' ? 'камера' : 'экран'}"></a>`).join('');
     return `<div class="ev ${e.kind}"><span class="t">${fmtTime(e.ts)}</span> <span class="badge ${c}">${name}</span> ${esc(e.text)}
-      ${e.comment ? `<div><i>${esc(e.comment)}</i></div>` : ''}${imgs ? `<div>${imgs}</div>` : ''}</div>`;
+      ${e.comment ? `<div><i>${esc(e.comment)}</i></div>` : ''}${imgs ? `<div>${imgs}</div>` : ''}${e.snap_deleted ? '<div class="muted">снимок удалён</div>' : ''}</div>`;
   }).join('');
 }
 
 setInterval(() => {
   if (!D) return;
-  const el = $('sTimer');
-  const st = D.status;
-  let t = /^stage(\d)$/.test(st) ? `Этап ${st.slice(5)}` : /^wait/.test(st) ? 'Ожидание' : st === 'done' ? 'Завершён' : 'Подготовка';
-  if (endAt != null) {
-    const left = D.paused ? (D.remaining_now || 0) : Math.max(0, (endAt - performance.now()) / 1000);
+  let t = D.status === 'run' ? `Этап ${D.stage_index + 1}` : D.status === 'wait' ? 'Ожидание' : D.status === 'done' ? 'Завершён' : 'Подготовка';
+  if (endAt != null && D.status === 'run') {
+    const left = D.paused ? (D.remaining || 0) : Math.max(0, (endAt - performance.now()) / 1000);
     t += ` · ${String(Math.floor(left / 60)).padStart(2, '0')}:${String(Math.floor(left % 60)).padStart(2, '0')}`;
     if (!D.paused && left <= 0) { endAt = null; setTimeout(load, 800); }
   }
-  el.textContent = t + (D.paused && /^(stage|wait)/.test(st) ? ' (пауза)' : '');
+  $('sTimer').textContent = t + (D.paused && D.status !== 'setup' && D.status !== 'done' ? ' (пауза)' : '');
 }, 300);
 
-// ---------------------------------------------------------------- кнопки
-function msg(text, ok) { $('actMsg').innerHTML = `<div class="${ok ? 'okmsg' : 'err'}">${esc(text)}</div>`; setTimeout(() => { $('actMsg').innerHTML = ''; }, 4000); }
+function msg(id, text, ok) { $(id).innerHTML = `<div class="${ok ? 'okmsg' : 'err'}">${esc(text)}</div>`; setTimeout(() => { $(id).innerHTML = ''; }, 4000); }
 
-$('bStart').onclick = async () => { try { show(await post({ action: 'start', stage: +$('bStart').dataset.stage })); } catch (e) { msg(e.message); } };
-$('bUnblock').onclick = async () => { try { show(await post({ action: 'unblock' })); } catch (e) { msg(e.message); } };
+$('bStart').onclick = async () => { try { show(await post({ action: 'start', stage: +$('bStart').dataset.stage })); } catch (e) { msg('actMsg', e.message); } };
+$('bUnblock').onclick = async () => { try { show(await post({ action: 'unblock' })); } catch (e) { msg('actMsg', e.message); } };
 
 $('bManual').onclick = async () => {
   try {
     show(await post({ action: 'manual', comment: $('vComment').value, cam: grabFrame($('vCam')), screen: grabFrame($('vScr')) }));
     $('vComment').value = '';
-    msg('Нарушение записано в журнал', true);
-  } catch (e) { msg(e.message); }
+    msg('actMsg', 'Нарушение записано в журнал', true);
+  } catch (e) { msg('actMsg', e.message); }
 };
 
-$('bFinish').onclick = () => {
-  $('modalBody').innerHTML = `<p>Завершить тест досрочно? Проверяемый больше не сможет отвечать.</p>
-    <label>Причина (попадёт в журнал)</label><input type="text" id="finReason"><p class="row"><button class="bad" id="mYes">Завершить</button><button class="sec" id="mNo">Отмена</button></p>`;
+function confirmModal(html, onYes, yesText, bad) {
+  $('modalBody').innerHTML = html + `<p class="row"><button class="${bad ? 'bad' : ''}" id="mYes" style="flex:0 0 auto">${yesText}</button><button class="sec" id="mNo" style="flex:0 0 auto">Отмена</button></p>`;
   $('modal').classList.remove('hidden');
   $('mNo').onclick = () => $('modal').classList.add('hidden');
-  $('mYes').onclick = async () => { $('modal').classList.add('hidden'); try { show(await post({ action: 'finish', comment: $('finReason').value })); } catch (e) { msg(e.message); } };
-};
+  $('mYes').onclick = () => { $('modal').classList.add('hidden'); onYes(); };
+}
 
-$('bDelete').onclick = () => {
-  $('modalBody').innerHTML = `<p>Удалить запись этого работника вместе с ответами и снимками? Это нельзя отменить.</p><p class="row"><button class="bad" id="mYes">Удалить</button><button class="sec" id="mNo">Отмена</button></p>`;
-  $('modal').classList.remove('hidden');
-  $('mNo').onclick = () => $('modal').classList.add('hidden');
-  $('mYes').onclick = async () => { const j = await post({ action: 'delete' }); location.href = j.test_id ? '/admin/test/' + j.test_id : '/admin'; };
-};
+$('bFinish').onclick = () => confirmModal('<p>Завершить тест досрочно? Работник больше не сможет отвечать.</p><label>Причина (попадёт в журнал)</label><input type="text" id="finReason">',
+  async () => { try { show(await post({ action: 'finish', comment: $('finReason') ? $('finReason').value : '' })); } catch (e) { msg('actMsg', e.message); } }, 'Завершить', true);
 
-$('bS2').onclick = async () => {
-  try { show(await post({ action: 'stage2', score: $('s2score').value, comment: $('s2comment').value })); $('s2msg').innerHTML = '<div class="okmsg">Оценка сохранена</div>'; }
-  catch (e) { $('s2msg').innerHTML = `<div class="err">${esc(e.message)}</div>`; }
+$('bDelete').onclick = () => confirmModal('<p>Удалить запись этого работника вместе с ответами и снимками? Это нельзя отменить.</p>',
+  async () => { const j = await post({ action: 'delete' }); location.href = j.test_id ? '/admin/test/' + j.test_id : '/admin'; }, 'Удалить', true);
+
+$('bGrade').onclick = async () => {
+  const grades = [...document.querySelectorAll('[data-gq]')].map((inp) => ({ stage: +inp.dataset.gs, qid: inp.dataset.gq, score: inp.value }));
+  try {
+    gradeDirty = false;
+    show(await post({ action: 'grade', grades, comment: $('gComment').value }));
+    msg('s2msg', 'Оценки сохранены', true);
+  } catch (e) { gradeDirty = true; msg('s2msg', e.message); }
 };
 
 // ---------------------------------------------------------------- видео
-let viewer = null;
 function setNone(on, text) {
   for (const id of ['nCam', 'nScr']) { $(id).classList.toggle('hidden', !on); if (text) $(id).textContent = text; }
 }
-
 load().then(() => {
   window.ICE = D ? D.ice : [];
   viewer = new Viewer(SID, $('vCam'), $('vScr'), 'high', {

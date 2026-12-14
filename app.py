@@ -1,32 +1,34 @@
-"""Трёхэтапное тестирование с наблюдением (камера + экран) — АО «Интергаз Центральная Азия».
+"""Тестирование с наблюдением (камера + экран) — АО «Интергаз Центральная Азия».
 
 Запуск:  python app.py      (порт 5000, пароль проверяющего — переменная ADMIN_PASSWORD, по умолчанию admin)
 """
 import base64
-import io
 import json
 import os
+import re
 import secrets
 import shutil
 import sqlite3
 import threading
 import time
+import uuid
 from datetime import datetime
 from functools import wraps
 
 from flask import (Flask, abort, jsonify, redirect, render_template, request,
                    send_file, send_from_directory, session, url_for)
 from flask_sock import Sock
-from openpyxl import Workbook, load_workbook
-from openpyxl.styles import Alignment, Font, PatternFill
+
+import excel_io
+import protocol
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.path.join(BASE, "data")
 SNAPS = os.path.join(DATA, "snaps")
-TEST_FILES = os.path.join(DATA, "tests")
-DB_PATH = os.path.join(DATA, "proctor.db")
-DEFAULT_QUESTIONS = os.path.join(BASE, "questions.xlsx")
-for d in (SNAPS, TEST_FILES):
+IMAGES = os.path.join(DATA, "images")
+DB_PATH = os.path.join(DATA, "proctor2.db")
+DEMO_QUESTIONS = os.path.join(BASE, "questions.xlsx")
+for d in (SNAPS, IMAGES):
     os.makedirs(d, exist_ok=True)
 
 COMPANY = "АО «Интергаз Центральная Азия»"
@@ -36,9 +38,16 @@ BRANCHES = ["Центральный аппарат", "УМГ «Уральск»"
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "admin")
 # Список STUN/TURN-серверов для видео. Для внутренней сети ДИТиС может указать свой TURN.
 ICE_SERVERS = json.loads(os.environ.get("ICE_SERVERS", '[{"urls": "stun:stun.l.google.com:19302"}]'))
+STAGE_TYPES = {"choice": "Тест с вариантами", "situation": "Ситуационные задания", "blitz": "Блиц"}
+PAUSE_NAMES = {
+    "hidden": "ушёл с вкладки теста", "blur": "переключился на другое окно",
+    "fullscreen": "вышел из полноэкранного режима", "screen": "остановлен показ экрана",
+    "camera": "отключена камера", "reload": "страница обновлена, ждём камеру и экран",
+    "disconnect": "потеряна связь со страницей работника",
+}
 
 app = Flask(__name__)
-app.config["MAX_CONTENT_LENGTH"] = 20 * 1024 * 1024
+app.config["MAX_CONTENT_LENGTH"] = 30 * 1024 * 1024
 secret_file = os.path.join(DATA, "secret.key")
 if not os.path.exists(secret_file):
     with open(secret_file, "w") as f:
@@ -53,20 +62,6 @@ def inject_company():
 
 
 LOCK = threading.RLock()
-STAGE_NAMES = {1: "Классический тест", 2: "Ситуационный тест", 3: "Блиц"}
-STATUS_NAMES = {
-    "new": "Нет согласия", "setup": "Включает камеру и экран",
-    "wait1": "Готов к этапу 1", "stage1": "Этап 1 идёт",
-    "wait2": "Готов к этапу 2", "stage2": "Этап 2 идёт",
-    "wait3": "Готов к этапу 3", "stage3": "Этап 3 идёт", "done": "Завершён",
-}
-PAUSE_NAMES = {
-    "hidden": "ушёл с вкладки теста", "blur": "переключился на другое окно",
-    "fullscreen": "вышел из полноэкранного режима", "screen": "остановлен показ экрана",
-    "camera": "отключена камера", "reload": "страница обновлена, ждём камеру и экран",
-    "disconnect": "потеряна связь со страницей работника",
-}
-
 
 # ---------------------------------------------------------------- база данных
 CON = sqlite3.connect(DB_PATH, check_same_thread=False)
@@ -77,28 +72,22 @@ def init_db():
     with LOCK:
         CON.executescript("""
         CREATE TABLE IF NOT EXISTS tests(
-            id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, token TEXT UNIQUE, created_at REAL,
-            questions_json TEXT, stage1_seconds INTEGER, blitz_seconds INTEGER, reload_limit INTEGER,
-            is_open INTEGER DEFAULT 1);
+            id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, token TEXT UNIQUE, created_at REAL, updated_at REAL,
+            config_json TEXT, is_open INTEGER DEFAULT 1, status TEXT DEFAULT 'draft');
         CREATE TABLE IF NOT EXISTS sessions(
-            id INTEGER PRIMARY KEY AUTOINCREMENT, token TEXT UNIQUE, fio TEXT, branch TEXT, position TEXT,
-            created_at REAL, questions_json TEXT, status TEXT DEFAULT 'new',
-            stage1_seconds INTEGER, blitz_seconds INTEGER, reload_limit INTEGER,
-            deadline REAL, remaining REAL, blitz_index INTEGER DEFAULT 0,
-            paused INTEGER DEFAULT 0, pause_reason TEXT, blocked INTEGER DEFAULT 0,
-            reload_count INTEGER DEFAULT 0, joined INTEGER DEFAULT 0,
-            consent_at REAL, s1_timeout INTEGER DEFAULT 0,
-            stage2_score REAL, stage2_comment TEXT, finished_at REAL, test_id INTEGER);
+            id INTEGER PRIMARY KEY AUTOINCREMENT, token TEXT UNIQUE, test_id INTEGER, preview INTEGER DEFAULT 0,
+            fio TEXT, branch TEXT, position TEXT, created_at REAL, config_json TEXT,
+            status TEXT DEFAULT 'setup', stage_index INTEGER DEFAULT 0, item_index INTEGER DEFAULT 0,
+            deadline REAL, remaining REAL, paused INTEGER DEFAULT 0, pause_reason TEXT, blocked INTEGER DEFAULT 0,
+            reload_count INTEGER DEFAULT 0, joined INTEGER DEFAULT 0, consent_at REAL,
+            grade_comment TEXT, finished_at REAL);
         CREATE TABLE IF NOT EXISTS answers(
-            session_id INTEGER, stage INTEGER, qid TEXT, answer TEXT, correct INTEGER, ts REAL,
+            session_id INTEGER, stage INTEGER, qid TEXT, answer TEXT, score REAL, ts REAL,
             PRIMARY KEY(session_id, stage, qid));
         CREATE TABLE IF NOT EXISTS events(
             id INTEGER PRIMARY KEY AUTOINCREMENT, session_id INTEGER, ts REAL, kind TEXT, text TEXT,
-            source TEXT, comment TEXT, cam_file TEXT, screen_file TEXT);
+            source TEXT, comment TEXT, cam_file TEXT, screen_file TEXT, snap_deleted INTEGER DEFAULT 0);
         """)
-        cols = [r["name"] for r in CON.execute("PRAGMA table_info(sessions)")]
-        if "test_id" not in cols:  # база от первой демо-версии
-            CON.execute("ALTER TABLE sessions ADD COLUMN test_id INTEGER")
         CON.commit()
 
 
@@ -119,52 +108,166 @@ def exe(sql, args=()):
         return cur.lastrowid
 
 
-# ---------------------------------------------------------------- вопросы (Excel)
-def _rows(ws):
-    out = []
-    for row in ws.iter_rows(min_row=2, values_only=True):
-        if row and any(v not in (None, "") for v in row):
-            out.append(["" if v is None else str(v).strip() for v in row])
+def now():
+    return time.time()
+
+
+# ---------------------------------------------------------------- конфигурация теста
+def new_id(prefix):
+    return prefix + uuid.uuid4().hex[:8]
+
+
+def _num(v, default, lo, hi):
+    try:
+        return max(lo, min(hi, float(str(v).replace(",", "."))))
+    except (TypeError, ValueError):
+        return default
+
+
+def normalize_config(cfg):
+    """Привести конфигурацию из редактора к единому виду (без проверки полноты)."""
+    out = {"reload_limit": int(_num(cfg.get("reload_limit", 2), 2, 0, 50)), "stages": []}
+    for st in (cfg.get("stages") or [])[:20]:
+        t = st.get("type") if st.get("type") in STAGE_TYPES else "choice"
+        stage = {"id": str(st.get("id") or new_id("st")), "type": t,
+                 "title": " ".join(str(st.get("title") or "").split())[:120] or STAGE_TYPES[t], "items": []}
+        if t in ("choice", "situation"):
+            stage["minutes"] = _num(st.get("minutes", 0), 0.0, 0.0, 600.0)
+        if t == "blitz":
+            stage["seconds"] = int(_num(st.get("seconds", 15), 15, 3, 600))
+        if t == "situation":
+            fields = [" ".join(str(x).split())[:80] for x in (st.get("fields") or []) if str(x).strip()]
+            stage["fields"] = fields[:6] or ["Ответ"]
+        for it in (st.get("items") or [])[:300]:
+            item = {"id": str(it.get("id") or new_id("q")), "text": str(it.get("text") or "").strip()[:3000],
+                    "image": str(it.get("image") or "").strip()[:500]}
+            if t == "situation":
+                item["max"] = _num(it.get("max", 5), 5.0, 0.0, 1000.0)
+            else:
+                opts = [str(o).strip()[:500] for o in (it.get("options") or [])][:6]
+                item["options"] = opts
+                item["multi"] = bool(it.get("multi"))
+                item["correct"] = sorted({int(c) for c in (it.get("correct") or [])
+                                          if str(c).isdigit() and int(c) < len(opts)})
+                item["scoring"] = "partial" if it.get("scoring") == "partial" else "all"
+                item["points"] = _num(it.get("points", 1), 1.0, 0.0, 100.0)
+            stage["items"].append(item)
+        out["stages"].append(stage)
     return out
 
 
-def parse_questions(path):
-    wb = load_workbook(path, data_only=True)
-    need = ["QUESTIONS_STAGE1", "QUESTIONS_STAGE2", "QUESTIONS_STAGE3"]
-    miss = [n for n in need if n not in wb.sheetnames]
-    if miss:
-        raise ValueError("в файле нет листов: " + ", ".join(miss))
-    res, errors = {}, []
-    for st, name in ((1, "QUESTIONS_STAGE1"), (3, "QUESTIONS_STAGE3")):
-        items = []
-        for i, r in enumerate(_rows(wb[name]), start=2):
-            r += [""] * (7 - len(r))
-            qid, text, a, b, c, d, right = r[:7]
-            right = right.upper().replace("А", "A").replace("В", "B").replace("С", "C")
-            if not text:
+def validate_config(cfg):
+    """Список ошибок: (этап, вопрос, текст). Пустой список — тест готов к созданию."""
+    errs = []
+    if not cfg["stages"]:
+        errs.append((None, None, "Добавьте хотя бы один этап"))
+    for si, st in enumerate(cfg["stages"]):
+        if not st["items"]:
+            errs.append((si, None, "В этапе нет ни одного вопроса или задания"))
+        for qi, it in enumerate(st["items"]):
+            if not it["text"] and not it["image"]:
+                errs.append((si, qi, "Нет текста вопроса"))
+            if st["type"] == "situation":
+                if it["max"] <= 0:
+                    errs.append((si, qi, "Максимальный балл должен быть больше нуля"))
                 continue
-            if right not in ("A", "B", "C", "D"):
-                errors.append(f"{name}, строка {i}: правильный ответ должен быть A, B, C или D")
-                continue
-            items.append({"id": qid or f"{st}-{i}", "text": text, "options": {"A": a, "B": b, "C": c, "D": d},
-                          "right": right})
-        res[str(st)] = items
-    items = []
-    for i, r in enumerate(_rows(wb["QUESTIONS_STAGE2"]), start=2):
-        r += [""] * (3 - len(r))
-        qid, img, text = r[:3]
-        if not text:
-            continue
-        if img and not img.startswith("http"):
-            img = "/static/img/" + img
-        items.append({"id": qid or f"2-{i}", "image": img, "text": text})
-    res["2"] = items
-    for st in ("1", "2", "3"):
-        if not res[st]:
-            errors.append(f"этап {st}: нет ни одного вопроса")
-    if errors:
-        raise ValueError("; ".join(errors))
-    return res
+            filled = [o for o in it["options"] if o]
+            if len(filled) < 2 or len(filled) != len(it["options"]):
+                errs.append((si, qi, "Нужно минимум 2 варианта ответа, пустых вариантов быть не должно"))
+            if not it["correct"]:
+                errs.append((si, qi, "Отметьте правильный ответ"))
+            elif not it["multi"] and len(it["correct"]) != 1:
+                errs.append((si, qi, "Отмечено несколько правильных — включите «Несколько правильных ответов»"))
+            if it["points"] <= 0:
+                errs.append((si, qi, "Балл за вопрос должен быть больше нуля"))
+    return errs
+
+
+def demo_config():
+    return normalize_config(excel_io.import_workbook(DEMO_QUESTIONS, new_id))
+
+
+# ---------------------------------------------------------------- подсчёт баллов
+def item_score(item, answer):
+    """Балл за вопрос с вариантами. answer — список номеров выбранных вариантов."""
+    chosen = set(answer or [])
+    corr = set(item["correct"])
+    if not chosen:
+        return 0.0
+    if not item.get("multi") or item.get("scoring") != "partial":
+        return float(item["points"]) if chosen == corr else 0.0
+    hits = len(chosen & corr)
+    wrong = len(chosen - corr)
+    return round(float(item["points"]) * max(0.0, (hits - wrong) / len(corr)), 2)
+
+
+def stage_max(st):
+    return sum(it["max"] if st["type"] == "situation" else it["points"] for it in st["items"])
+
+
+def session_scores(s):
+    """[{score, max, graded}] по этапам + итог."""
+    cfg = json.loads(s["config_json"])
+    rows = qa("SELECT stage, qid, score FROM answers WHERE session_id=?", (s["id"],))
+    sc = {(r["stage"], r["qid"]): r["score"] for r in rows}
+    out = []
+    for i, st in enumerate(cfg["stages"]):
+        vals = [sc.get((i, it["id"])) for it in st["items"]]
+        graded = all(v is not None for v in vals) if st["type"] == "situation" else True
+        out.append({"title": st["title"], "type": st["type"], "score": round(sum(v or 0 for v in vals), 2),
+                    "max": round(stage_max(st), 2), "graded": graded})
+    total = round(sum(x["score"] for x in out), 2)
+    total_max = round(sum(x["max"] for x in out), 2)
+    return out, total, total_max
+
+
+# ---------------------------------------------------------------- картинки
+def save_image(fileobj):
+    from PIL import Image, ImageOps
+    try:
+        im = Image.open(fileobj)
+        im = ImageOps.exif_transpose(im)
+        im.load()
+    except Exception:
+        raise ValueError("Это не картинка или файл повреждён. Подойдут JPG и PNG.")
+    if im.mode in ("RGBA", "LA", "P"):
+        im = im.convert("RGBA")
+        bg = Image.new("RGB", im.size, "white")
+        bg.paste(im, mask=im.split()[-1])
+        im = bg
+    else:
+        im = im.convert("RGB")
+    im.thumbnail((1600, 1600))
+    name = uuid.uuid4().hex + ".jpg"
+    im.save(os.path.join(IMAGES, name), "JPEG", quality=85)
+    return "/media/" + name
+
+
+MEDIA_RE = re.compile(r"/media/([0-9a-f]{32}\.jpg)")
+
+
+def gc_images(min_age=7200):
+    """Удалить загруженные картинки, на которые не ссылается ни один тест и ни один участник.
+    Свежие (моложе min_age) не трогаем: их могли только что загрузить в ещё не сохранённый тест."""
+    used = set()
+    for r in qa("SELECT config_json FROM tests"):
+        used.update(MEDIA_RE.findall(r["config_json"] or ""))
+    for r in qa("SELECT config_json FROM sessions"):
+        used.update(MEDIA_RE.findall(r["config_json"] or ""))
+    for name in os.listdir(IMAGES):
+        p = os.path.join(IMAGES, name)
+        if name not in used and now() - os.path.getmtime(p) > min_age:
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+
+
+@app.route("/media/<name>")
+def media(name):
+    if not re.fullmatch(r"[0-9a-f]{32}\.jpg", name):
+        abort(404)
+    return send_from_directory(IMAGES, name, max_age=86400)
 
 
 # ---------------------------------------------------------------- WebSocket-комнаты
@@ -192,7 +295,6 @@ def broadcast(sid, role, msg):
 
 
 def notify(sid):
-    """Сообщить обеим сторонам, что состояние сессии изменилось."""
     broadcast(sid, "examinee", {"type": "state"})
     broadcast(sid, "examiner", {"type": "update", "sid": sid})
 
@@ -204,8 +306,12 @@ def presence(sid):
     broadcast(sid, "examiner", msg)
 
 
+def online(sid):
+    return bool(room(sid)["examinee"])
+
+
 def public_base():
-    """Публичный адрес туннеля (если запущен через start.sh), иначе пусто — тогда берётся адрес из браузера."""
+    """Публичный адрес туннеля (если запущен через start.sh), иначе пусто."""
     try:
         with open(os.path.join(DATA, "public_url.txt")) as f:
             return f.read().strip()
@@ -213,15 +319,7 @@ def public_base():
         return ""
 
 
-def online(sid):
-    return bool(room(sid)["examinee"])
-
-
-# ---------------------------------------------------------------- логика сессии
-def now():
-    return time.time()
-
-
+# ---------------------------------------------------------------- ход теста
 def sess_by_token(token):
     s = q1("SELECT * FROM sessions WHERE token=?", (token,))
     if not s:
@@ -243,6 +341,14 @@ def test_by_id(tid):
     return t
 
 
+def cfg_of(s):
+    return json.loads(s["config_json"])
+
+
+def running(s):
+    return s["status"] in ("wait", "run")
+
+
 def add_event(sid, kind, text, source="auto", comment=None, cam=None, screen=None):
     eid = exe("INSERT INTO events(session_id, ts, kind, text, source, comment) VALUES(?,?,?,?,?,?)",
               (sid, now(), kind, text, source, comment))
@@ -258,48 +364,50 @@ def add_event(sid, kind, text, source="auto", comment=None, cam=None, screen=Non
     return eid
 
 
-def score_stage(s, stage):
-    qs = json.loads(s["questions_json"])[str(stage)]
-    ans = {r["qid"]: r for r in qa("SELECT * FROM answers WHERE session_id=? AND stage=?", (s["id"], stage))}
-    correct = sum(1 for q in qs if ans.get(q["id"]) and ans[q["id"]]["correct"])
-    return correct, len(qs)
+def stage_title(s, i):
+    st = cfg_of(s)["stages"]
+    return f"этап {i + 1} «{st[i]['title']}»" if i < len(st) else f"этап {i + 1}"
 
 
-def finish_stage1(s, timeout=False):
-    exe("UPDATE sessions SET status='wait2', deadline=NULL, remaining=NULL, s1_timeout=? WHERE id=?",
-        (1 if timeout else 0, s["id"]))
-    add_event(s["id"], "stage", "Этап 1 завершён" + (" по истечении времени" if timeout else " работником"),
+def finish_stage(s, timeout=False, by="работником"):
+    cfg = cfg_of(s)
+    i = s["stage_index"]
+    add_event(s["id"], "stage", f"Завершён {stage_title(s, i)}" + (" по истечении времени" if timeout else f" {by}"),
               source="system")
+    if i + 1 < len(cfg["stages"]):
+        exe("UPDATE sessions SET status='wait', stage_index=?, item_index=0, deadline=NULL, remaining=NULL "
+            "WHERE id=?", (i + 1, s["id"]))
+    else:
+        exe("UPDATE sessions SET status='done', deadline=NULL, remaining=NULL, paused=0, finished_at=? WHERE id=?",
+            (now(), s["id"]))
+        add_event(s["id"], "stage", "Тест завершён", source="system")
 
 
 def blitz_advance(s):
-    """Перейти к следующему вопросу блица (или завершить тест)."""
-    qs = json.loads(s["questions_json"])["3"]
-    nxt = (s["blitz_index"] or 0) + 1
-    if nxt >= len(qs):
-        exe("UPDATE sessions SET status='done', deadline=NULL, remaining=NULL, paused=0, blitz_index=?, "
-            "finished_at=? WHERE id=?", (nxt, now(), s["id"]))
-        add_event(s["id"], "stage", "Тест завершён", source="system")
+    st = cfg_of(s)["stages"][s["stage_index"]]
+    nxt = s["item_index"] + 1
+    if nxt >= len(st["items"]):
+        finish_stage(s, by="— пройдены все вопросы")
     else:
-        exe("UPDATE sessions SET blitz_index=?, deadline=? WHERE id=?", (nxt, now() + s["blitz_seconds"], s["id"]))
+        exe("UPDATE sessions SET item_index=?, deadline=? WHERE id=?", (nxt, now() + st["seconds"], s["id"]))
 
 
 def tick(sid):
     """Проверить таймеры на сервере. Возвращает свежую запись сессии."""
     changed = False
     with LOCK:
-        for _ in range(1000):
+        for _ in range(2000):
             s = sess_by_id(sid)
-            if s["paused"] or s["blocked"] or not s["deadline"] or now() < s["deadline"]:
+            if s["status"] != "run" or s["paused"] or s["blocked"] or not s["deadline"] or now() < s["deadline"]:
                 break
-            if s["status"] == "stage1":
-                finish_stage1(s, timeout=True)
-            elif s["status"] == "stage3":
-                q = json.loads(s["questions_json"])["3"][s["blitz_index"]]
-                exe("INSERT OR IGNORE INTO answers VALUES(?,?,?,?,?,?)", (sid, 3, q["id"], "", 0, now()))
+            st = cfg_of(s)["stages"][s["stage_index"]]
+            if st["type"] == "blitz":
+                q = st["items"][s["item_index"]]
+                exe("INSERT OR IGNORE INTO answers VALUES(?,?,?,?,?,?)",
+                    (sid, s["stage_index"], q["id"], "[]", 0.0, now()))
                 blitz_advance(s)
             else:
-                break
+                finish_stage(s, timeout=True)
             changed = True
         s = sess_by_id(sid)
     if changed:
@@ -332,24 +440,20 @@ def do_resume(sid):
     return True
 
 
-def start_stage(s, n):
-    """Проверяющий запускает этап n. Возвращает True, если этап начат."""
-    if s["status"] != f"wait{n}":
+def start_stage(s, i, by="Проверяющий начал"):
+    if s["status"] != "wait" or s["stage_index"] != i:
         return False
-    sid = s["id"]
+    st = cfg_of(s)["stages"][i]
+    if st["type"] == "blitz":
+        dl = now() + st["seconds"]
+    else:
+        dl = now() + st["minutes"] * 60 if st.get("minutes") else None
     with LOCK:
-        if n == 1:
-            exe("UPDATE sessions SET status='stage1', deadline=? WHERE id=?", (now() + s["stage1_seconds"], sid))
-        elif n == 2:
-            exe("UPDATE sessions SET status='stage2', deadline=NULL WHERE id=?", (sid,))
-        else:
-            exe("UPDATE sessions SET status='stage3', blitz_index=0, deadline=? WHERE id=?",
-                (now() + s["blitz_seconds"], sid))
-        if s["paused"]:  # время на паузе не идёт
-            exe("UPDATE sessions SET remaining=deadline-?, deadline=NULL WHERE id=? AND deadline IS NOT NULL",
-                (now(), sid))
-    add_event(sid, "stage", f"Проверяющий начал этап {n} «{STAGE_NAMES[n]}»", source="system")
-    notify(sid)
+        exe("UPDATE sessions SET status='run', item_index=0, deadline=? WHERE id=?", (dl, s["id"]))
+        if s["paused"] and dl:  # время на паузе не идёт
+            exe("UPDATE sessions SET remaining=?, deadline=NULL WHERE id=?", (dl - now(), s["id"]))
+    add_event(s["id"], "stage", f"{by} {stage_title(s, i)}", source="system")
+    notify(s["id"])
     return True
 
 
@@ -359,70 +463,69 @@ def remaining_of(s):
     return s["remaining"]
 
 
+def public_item(it, stype):
+    d = {"id": it["id"], "text": it["text"], "image": it["image"]}
+    if stype != "situation":
+        d["options"] = it["options"]
+        d["multi"] = it.get("multi", False)
+    return d
+
+
 def public_state(s):
     """Состояние для страницы работника (без правильных ответов)."""
-    qs = json.loads(s["questions_json"])
-    st = s["status"]
-    t = q1("SELECT name FROM tests WHERE id=?", (s["test_id"],)) if s["test_id"] else None
-    out = {"status": st, "fio": s["fio"], "test_name": t["name"] if t else "", "paused": bool(s["paused"]),
+    cfg = cfg_of(s)
+    t = q1("SELECT name FROM tests WHERE id=?", (s["test_id"],))
+    i = s["stage_index"]
+    stages = [{"title": st["title"], "type": st["type"], "count": len(st["items"]), "minutes": st.get("minutes", 0),
+               "seconds": st.get("seconds", 0), "fields": st.get("fields", [])} for st in cfg["stages"]]
+    out = {"status": s["status"], "stage_index": i, "stages": stages, "fio": s["fio"],
+           "test_name": t["name"] if t else "", "preview": bool(s["preview"]), "paused": bool(s["paused"]),
            "pause_reason": s["pause_reason"], "blocked": bool(s["blocked"]), "reload_count": s["reload_count"],
-           "reload_limit": s["reload_limit"], "counts": {k: len(v) for k, v in qs.items()},
-           "stage1_minutes": round(s["stage1_seconds"] / 60, 1), "blitz_seconds": s["blitz_seconds"],
-           "ice": ICE_SERVERS, "remaining": remaining_of(s)}
-    stage_no = int(st[-1]) if st[-1].isdigit() else 0
-    ans = {r["qid"]: r["answer"] for r in qa("SELECT qid, answer FROM answers WHERE session_id=? AND stage=?",
-                                              (s["id"], stage_no))}
-    if st == "stage1":
-        out["questions"] = [{"id": q["id"], "text": q["text"], "options": q["options"]} for q in qs["1"]]
-        out["answers"] = ans
-    elif st == "stage2":
-        out["questions"] = qs["2"]
-        out["answers"] = {k: json.loads(v) if v else {} for k, v in ans.items()}
-    elif st == "stage3":
-        i = s["blitz_index"]
-        q = qs["3"][i]
-        out["blitz"] = {"index": i, "total": len(qs["3"]),
-                        "question": {"id": q["id"], "text": q["text"], "options": q["options"]}}
-    elif st == "done":
-        c1, t1 = score_stage(s, 1)
-        c3, t3 = score_stage(s, 3)
-        out["result"] = {"s1": [c1, t1], "s3": [c3, t3], "s2": s["stage2_score"]}
+           "reload_limit": cfg["reload_limit"], "ice": ICE_SERVERS, "remaining": remaining_of(s)}
+    if s["status"] == "run":
+        st = cfg["stages"][i]
+        ans = {r["qid"]: json.loads(r["answer"]) for r in
+               qa("SELECT qid, answer FROM answers WHERE session_id=? AND stage=?", (s["id"], i)) if r["answer"]}
+        if st["type"] == "blitz":
+            q = st["items"][s["item_index"]]
+            out["blitz"] = {"index": s["item_index"], "total": len(st["items"]), "item": public_item(q, "blitz")}
+        else:
+            out["items"] = [public_item(it, st["type"]) for it in st["items"]]
+            out["answers"] = ans
+    elif s["status"] == "done":
+        out["result"] = session_scores(s)
     return out
 
 
 def session_brief(s):
-    c1, t1 = score_stage(s, 1)
-    c3, t3 = score_stage(s, 3)
-    ev = qa("SELECT kind, ts FROM events WHERE session_id=? AND kind IN ('violation','manual','reload') "
-            "ORDER BY id DESC", (s["id"],))
-    answered = {r["stage"]: r["n"] for r in qa(
-        "SELECT stage, COUNT(*) n FROM answers WHERE session_id=? AND answer<>'' GROUP BY stage", (s["id"],))}
+    scores, total, total_max = session_scores(s)
+    ev = qa("SELECT ts FROM events WHERE session_id=? AND kind IN ('violation','manual','reload') ORDER BY id DESC",
+            (s["id"],))
+    cfg = cfg_of(s)
+    i = s["stage_index"]
+    cur = cfg["stages"][i] if i < len(cfg["stages"]) else None
+    answered = q1("SELECT COUNT(*) n FROM answers WHERE session_id=? AND stage=? AND answer NOT IN ('', '[]', '{}')",
+                  (s["id"], i))["n"]
     return {"id": s["id"], "fio": s["fio"], "branch": s["branch"], "position": s["position"],
             "created": datetime.fromtimestamp(s["created_at"]).strftime("%d.%m.%Y %H:%M"),
-            "status": s["status"], "status_name": STATUS_NAMES.get(s["status"]), "online": online(s["id"]),
-            "paused": bool(s["paused"]), "pause_name": PAUSE_NAMES.get(s["pause_reason"], s["pause_reason"]),
-            "blocked": bool(s["blocked"]), "s1": [c1, t1], "s3": [c3, t3], "s2": s["stage2_score"],
-            "total": c1 + c3 + (s["stage2_score"] or 0), "violations": len(ev),
-            "last_violation": ev[0]["ts"] if ev else None, "answered": answered,
-            "blitz_index": s["blitz_index"], "remaining": remaining_of(s), "reload_count": s["reload_count"],
-            "reload_limit": s["reload_limit"]}
+            "status": s["status"], "stage_index": i, "stage_title": cur["title"] if cur else "",
+            "stage_type": cur["type"] if cur else "", "stage_count": len(cfg["stages"]),
+            "items_in_stage": len(cur["items"]) if cur else 0, "item_index": s["item_index"], "answered": answered,
+            "online": online(s["id"]), "paused": bool(s["paused"]),
+            "pause_name": PAUSE_NAMES.get(s["pause_reason"], s["pause_reason"]), "blocked": bool(s["blocked"]),
+            "scores": scores, "total": total, "total_max": total_max,
+            "ungraded": s["status"] == "done" and any(not x["graded"] for x in scores),
+            "violations": len(ev), "last_violation": ev[0]["ts"] if ev else None, "remaining": remaining_of(s),
+            "reload_count": s["reload_count"], "reload_limit": cfg["reload_limit"]}
 
 
-def admin_state(s):
-    qs = json.loads(s["questions_json"])
-    d = dict(s)
-    d.pop("questions_json")
-    d.update(session_brief(s))
-    t = q1("SELECT id, name FROM tests WHERE id=?", (s["test_id"],)) if s["test_id"] else None
-    d["test"] = dict(t) if t else None
-    answers = qa("SELECT * FROM answers WHERE session_id=? AND stage=2", (s["id"],))
-    a2 = {a["qid"]: json.loads(a["answer"]) if a["answer"] else {} for a in answers}
-    d["stage2"] = [{"id": q["id"], "text": q["text"], "image": q["image"], "answer": a2.get(q["id"], {})}
-                   for q in qs["2"]]
-    d["counts"] = {k: len(v) for k, v in qs.items()}
-    d["events"] = [dict(e) for e in qa("SELECT * FROM events WHERE session_id=? ORDER BY id DESC", (s["id"],))]
-    d["ice"] = ICE_SERVERS
-    return d
+def status_text(b):
+    if b["status"] == "setup":
+        return "Включает камеру и экран"
+    if b["status"] == "done":
+        return "Завершён"
+    n = b["stage_index"] + 1
+    return f"Готов к этапу {n}" if b["status"] == "wait" else f"Этап {n} идёт"
 
 
 # ---------------------------------------------------------------- страницы работника
@@ -439,7 +542,7 @@ def favicon():
 @app.route("/test/<ttoken>")
 def register_page(ttoken):
     t = q1("SELECT * FROM tests WHERE token=?", (ttoken,))
-    if not t:
+    if not t or t["status"] != "published":
         abort(404)
     return render_template("register.html", test=t, branches=BRANCHES)
 
@@ -447,7 +550,7 @@ def register_page(ttoken):
 @app.post("/api/test/<ttoken>/register")
 def api_register(ttoken):
     t = q1("SELECT * FROM tests WHERE token=?", (ttoken,))
-    if not t:
+    if not t or t["status"] != "published":
         abort(404)
     if not t["is_open"]:
         return jsonify(error="Регистрация на этот тест закрыта. Обратитесь к проверяющему."), 403
@@ -460,10 +563,9 @@ def api_register(ttoken):
     if not data.get("consent"):
         return jsonify(error="Нужно согласие на обработку персональных данных"), 400
     token = secrets.token_urlsafe(9)
-    sid = exe("INSERT INTO sessions(token, fio, branch, position, created_at, questions_json, stage1_seconds, "
-              "blitz_seconds, reload_limit, status, consent_at, test_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-              (token, fio[:150], branch[:100], position[:150], now(), t["questions_json"], t["stage1_seconds"],
-               t["blitz_seconds"], t["reload_limit"], "setup", now(), t["id"]))
+    sid = exe("INSERT INTO sessions(token, test_id, fio, branch, position, created_at, config_json, consent_at) "
+              "VALUES(?,?,?,?,?,?,?,?)", (token, t["id"], fio[:150], branch[:100], position[:150], now(),
+                                          t["config_json"], now()))
     add_event(sid, "stage", "Работник зарегистрировался и дал согласие на обработку персональных данных",
               source="system")
     return jsonify(token=token)
@@ -472,7 +574,7 @@ def api_register(ttoken):
 @app.route("/t/<token>")
 def examinee_page(token):
     s = sess_by_token(token)
-    t = q1("SELECT token FROM tests WHERE id=?", (s["test_id"],)) if s["test_id"] else None
+    t = q1("SELECT token FROM tests WHERE id=?", (s["test_id"],))
     return render_template("examinee.html", token=token, test_token=t["token"] if t else "")
 
 
@@ -488,11 +590,11 @@ def token_api(f):
 @token_api
 def api_join(s):
     sid = s["id"]
-    if s["status"] not in ("new", "setup", "done"):
+    if running(s) and not s["preview"]:
         if s["joined"]:
             exe("UPDATE sessions SET reload_count=reload_count+1 WHERE id=?", (sid,))
             s = sess_by_id(sid)
-            lim = s["reload_limit"]
+            lim = cfg_of(s)["reload_limit"]
             txt = f"Страница обновлена или открыта заново ({s['reload_count']}-й раз"
             txt += f", лимит {lim})" if lim else ", без лимита)"
             add_event(sid, "reload", txt)
@@ -512,22 +614,12 @@ def api_state(s):
     return jsonify(public_state(s))
 
 
-@app.post("/api/t/<token>/consent")
-@token_api
-def api_consent(s):
-    if s["status"] == "new":
-        exe("UPDATE sessions SET status='setup', consent_at=? WHERE id=?", (now(), s["id"]))
-        add_event(s["id"], "stage", "Дано согласие на обработку персональных данных", source="system")
-        notify(s["id"])
-    return jsonify(public_state(sess_by_id(s["id"])))
-
-
 @app.post("/api/t/<token>/ready")
 @token_api
 def api_ready(s):
     """Камера, экран и полноэкранный режим включены."""
     if s["status"] == "setup":
-        exe("UPDATE sessions SET status='wait1' WHERE id=?", (s["id"],))
+        exe("UPDATE sessions SET status='wait', stage_index=0 WHERE id=?", (s["id"],))
         add_event(s["id"], "stage", "Камера и показ экрана включены, работник готов к этапу 1", source="system")
     elif s["paused"]:
         if do_resume(s["id"]):
@@ -537,12 +629,22 @@ def api_ready(s):
     return jsonify(public_state(sess_by_id(s["id"])))
 
 
+@app.post("/api/t/<token>/self_start")
+@token_api
+def api_self_start(s):
+    """Только для просмотра «глазами работника»: этап запускается без проверяющего."""
+    if not s["preview"]:
+        abort(403)
+    start_stage(s, s["stage_index"], by="Просмотр: начат")
+    return jsonify(public_state(tick(s["id"])))
+
+
 @app.post("/api/t/<token>/pause")
 @token_api
 def api_pause(s):
     data = request.get_json(force=True)
     reason = data.get("reason", "blur")
-    if s["status"] not in ("new", "setup", "done"):
+    if running(s) and not s["preview"]:
         if do_pause(s["id"], reason):
             add_event(s["id"], "violation", "Пауза: " + PAUSE_NAMES.get(reason, reason),
                       cam=data.get("cam"), screen=data.get("screen"))
@@ -554,16 +656,17 @@ def api_pause(s):
 @token_api
 def api_event(s):
     data = request.get_json(force=True)
-    add_event(s["id"], data.get("kind", "violation"), data.get("text", "")[:300],
-              cam=data.get("cam"), screen=data.get("screen"))
-    notify(s["id"])
+    if not s["preview"]:
+        add_event(s["id"], data.get("kind", "violation"), data.get("text", "")[:300],
+                  cam=data.get("cam"), screen=data.get("screen"))
+        notify(s["id"])
     return jsonify(ok=True)
 
 
 @app.post("/api/t/<token>/bye")
 def api_bye(token):
     s = sess_by_token(token)
-    if s["status"] not in ("new", "setup", "done"):
+    if running(s) and not s["preview"]:
         add_event(s["id"], "info", "Страница теста закрыта или обновляется")
         notify(s["id"])
     return ("", 204)
@@ -573,24 +676,31 @@ def api_bye(token):
 @token_api
 def api_answer(s):
     data = request.get_json(force=True)
-    stage, qid, ans = int(data["stage"]), str(data["qid"]), data.get("answer", "")
-    if s["paused"] or s["blocked"] or s["status"] != f"stage{stage}":
+    stage, qid, ans = int(data["stage"]), str(data["qid"]), data.get("answer")
+    if s["paused"] or s["blocked"] or s["status"] != "run" or s["stage_index"] != stage:
         return jsonify(error="Сейчас ответ не принимается", state=public_state(s)), 409
-    qs = {q["id"]: q for q in json.loads(s["questions_json"])[str(stage)]}
-    if qid not in qs:
+    st = cfg_of(s)["stages"][stage]
+    items = {it["id"]: it for it in st["items"]}
+    if qid not in items:
         abort(400)
-    if stage == 3:
-        cur = json.loads(s["questions_json"])["3"][s["blitz_index"]]
-        if cur["id"] != qid:
-            return jsonify(error="Время на этот вопрос истекло", state=public_state(s)), 409
-    correct = None
-    if stage in (1, 3):
-        correct = 1 if ans == qs[qid]["right"] else 0
+    if st["type"] == "blitz" and st["items"][s["item_index"]]["id"] != qid:
+        return jsonify(error="Время на этот вопрос истекло", state=public_state(s)), 409
+    if st["type"] == "situation":
+        ans = {str(k)[:80]: str(v)[:5000] for k, v in (ans or {}).items()}
+        prev = q1("SELECT score FROM answers WHERE session_id=? AND stage=? AND qid=?", (s["id"], stage, qid))
+        exe("INSERT OR REPLACE INTO answers VALUES(?,?,?,?,?,?)",
+            (s["id"], stage, qid, json.dumps(ans, ensure_ascii=False), prev["score"] if prev else None, now()))
     else:
-        ans = json.dumps(ans, ensure_ascii=False)
-    exe("INSERT OR REPLACE INTO answers VALUES(?,?,?,?,?,?)", (s["id"], stage, qid, ans, correct, now()))
-    if stage == 3:
-        blitz_advance(sess_by_id(s["id"]))
+        it = items[qid]
+        if not isinstance(ans, list):
+            ans = [] if ans in (None, "") else [ans]
+        ans = sorted({int(a) for a in ans if str(a).isdigit() and int(a) < len(it["options"])})
+        if not it.get("multi"):
+            ans = ans[:1]
+        exe("INSERT OR REPLACE INTO answers VALUES(?,?,?,?,?,?)",
+            (s["id"], stage, qid, json.dumps(ans), item_score(it, ans), now()))
+        if st["type"] == "blitz":
+            blitz_advance(sess_by_id(s["id"]))
     notify(s["id"])
     return jsonify(public_state(tick(s["id"])))
 
@@ -599,16 +709,14 @@ def api_answer(s):
 @token_api
 def api_finish(s):
     stage = int(request.get_json(force=True)["stage"])
-    if s["status"] == "stage1" and stage == 1 and not s["paused"]:
-        finish_stage1(s)
-    elif s["status"] == "stage2" and stage == 2 and not s["paused"]:
-        exe("UPDATE sessions SET status='wait3' WHERE id=?", (s["id"],))
-        add_event(s["id"], "stage", "Этап 2 завершён работником", source="system")
+    if s["status"] == "run" and s["stage_index"] == stage and not s["paused"]:
+        if cfg_of(s)["stages"][stage]["type"] != "blitz":
+            finish_stage(s)
     notify(s["id"])
     return jsonify(public_state(sess_by_id(s["id"])))
 
 
-# ---------------------------------------------------------------- проверяющий
+# ---------------------------------------------------------------- проверяющий: вход и страницы
 def admin_required(f):
     @wraps(f)
     def w(*a, **kw):
@@ -645,10 +753,19 @@ def admin_home():
     return render_template("admin.html")
 
 
+@app.route("/admin/edit/<int:tid>")
+@admin_required
+def admin_edit_page(tid):
+    test_by_id(tid)
+    return render_template("editor.html", tid=tid)
+
+
 @app.route("/admin/test/<int:tid>")
 @admin_required
 def admin_test_page(tid):
-    test_by_id(tid)
+    t = test_by_id(tid)
+    if t["status"] != "published":
+        return redirect(url_for("admin_edit_page", tid=tid))
     return render_template("test.html", tid=tid)
 
 
@@ -659,27 +776,11 @@ def admin_session_page(sid):
     return render_template("session.html", sid=sid)
 
 
-def _parse_settings(data):
-    try:
-        m = float(str(data.get("stage1_minutes", "20")).replace(",", "."))
-        b = int(data.get("blitz_seconds", 15))
-        r = int(data.get("reload_limit", 2))
-        assert 1 <= m <= 240 and 3 <= b <= 300 and 0 <= r <= 50
-    except Exception:
-        raise ValueError("проверьте значения: минуты 1–240, секунды 3–300, лимит 0–50")
-    return int(m * 60), b, r
-
-
-def _save_questions_upload(f, dest):
-    tmp = dest + ".tmp"
-    f.save(tmp)
-    try:
-        qs = parse_questions(tmp)
-    except Exception as e:
-        os.remove(tmp)
-        raise ValueError(f"файл вопросов не принят: {e}")
-    os.replace(tmp, dest)
-    return qs
+# ---------------------------------------------------------------- проверяющий: тесты и конструктор
+def test_counts(tid):
+    rows = qa("SELECT id, status FROM sessions WHERE test_id=? AND preview=0", (tid,))
+    return {"total": len(rows), "done": sum(1 for r in rows if r["status"] == "done"),
+            "online": sum(1 for r in rows if online(r["id"]))}
 
 
 @app.get("/admin/api/tests")
@@ -687,130 +788,248 @@ def _save_questions_upload(f, dest):
 def admin_tests():
     out = []
     for t in qa("SELECT * FROM tests ORDER BY id DESC"):
-        rows = qa("SELECT id, status FROM sessions WHERE test_id=?", (t["id"],))
-        qs = json.loads(t["questions_json"])
-        out.append({"id": t["id"], "name": t["name"], "is_open": bool(t["is_open"]),
-                    "created": datetime.fromtimestamp(t["created_at"]).strftime("%d.%m.%Y %H:%M"),
-                    "link": url_for("register_page", ttoken=t["token"]), "total": len(rows),
-                    "done": sum(1 for r in rows if r["status"] == "done"),
-                    "online": sum(1 for r in rows if online(r["id"])),
-                    "counts": {k: len(v) for k, v in qs.items()}})
+        cfg = json.loads(t["config_json"])
+        d = {"id": t["id"], "name": t["name"], "status": t["status"], "is_open": bool(t["is_open"]),
+             "created": datetime.fromtimestamp(t["created_at"]).strftime("%d.%m.%Y %H:%M"),
+             "link": url_for("register_page", ttoken=t["token"]),
+             "stages": [f"{st['title']} — {len(st['items'])}" for st in cfg["stages"]]}
+        d.update(test_counts(t["id"]))
+        out.append(d)
     return jsonify(tests=out, base=public_base())
 
 
 @app.post("/admin/api/tests")
 @admin_required
 def admin_create_test():
-    form = request.form
-    name = " ".join((form.get("name") or "").split())
-    if not name:
-        return jsonify(error="Укажите название теста"), 400
-    try:
-        s1, b, r = _parse_settings(form)
-        tid = exe("INSERT INTO tests(name, token, created_at, questions_json, stage1_seconds, blitz_seconds, "
-                  "reload_limit) VALUES(?,?,?,?,?,?,?)", (name[:200], secrets.token_urlsafe(7), now(), "{}", s1, b, r))
-        dest = os.path.join(TEST_FILES, f"{tid}.xlsx")
-        f = request.files.get("file")
-        if f and f.filename:
-            try:
-                qs = _save_questions_upload(f, dest)
-            except ValueError:
-                exe("DELETE FROM tests WHERE id=?", (tid,))
-                raise
-        else:
-            shutil.copy(DEFAULT_QUESTIONS, dest)
-            qs = parse_questions(dest)
-        exe("UPDATE tests SET questions_json=? WHERE id=?", (json.dumps(qs, ensure_ascii=False), tid))
-    except ValueError as e:
-        msg = str(e)
-        return jsonify(error=msg[:1].upper() + msg[1:]), 400
+    data = request.get_json(force=True)
+    pilot = data.get("template") == "pilot"
+    cfg = demo_config() if pilot else {"reload_limit": 2, "stages": []}
+    tid = exe("INSERT INTO tests(name, token, created_at, updated_at, config_json, status) VALUES(?,?,?,?,?,?)",
+              ("Новый тест", secrets.token_urlsafe(7), now(), now(), json.dumps(cfg, ensure_ascii=False), "draft"))
     return jsonify(id=tid)
+
+
+@app.get("/admin/api/test/<int:tid>/config")
+@admin_required
+def admin_get_config(tid):
+    t = test_by_id(tid)
+    return jsonify(id=t["id"], name=t["name"], status=t["status"], config=json.loads(t["config_json"]),
+                   participants=test_counts(tid)["total"], types=STAGE_TYPES)
+
+
+@app.post("/admin/api/test/<int:tid>/config")
+@admin_required
+def admin_save_config(tid):
+    """Сохранить из конструктора. mode: draft — черновик, publish — создать тест / сохранить изменения."""
+    t = test_by_id(tid)
+    data = request.get_json(force=True)
+    name = " ".join((data.get("name") or "").split())[:200]
+    cfg = normalize_config(data.get("config") or {})
+    mode = data.get("mode", "draft")
+    if not name:
+        return jsonify(error="Укажите название теста", errors=[]), 400
+    publish = mode == "publish" or t["status"] == "published"
+    if publish:
+        errs = validate_config(cfg)
+        if errs:
+            return jsonify(error="Не сохранено: исправьте места, отмеченные красным",
+                           errors=[{"stage": a, "item": b, "text": c} for a, b, c in errs]), 400
+    exe("UPDATE tests SET name=?, config_json=?, updated_at=?, status=? WHERE id=?",
+        (name, json.dumps(cfg, ensure_ascii=False), now(), "published" if publish else "draft", tid))
+    gc_images()
+    return jsonify(ok=True, status="published" if publish else "draft", config=cfg)
+
+
+@app.post("/admin/api/image")
+@admin_required
+def admin_upload_image():
+    f = request.files.get("file")
+    if not f:
+        return jsonify(error="Файл не выбран"), 400
+    try:
+        url = save_image(f.stream)
+    except ValueError as e:
+        return jsonify(error=str(e)), 400
+    return jsonify(url=url)
+
+
+@app.post("/admin/api/import-excel")
+@admin_required
+def admin_import_excel():
+    f = request.files.get("file")
+    if not f:
+        return jsonify(error="Файл не выбран"), 400
+    tmp = os.path.join(DATA, f"import_{uuid.uuid4().hex}.xlsx")
+    f.save(tmp)
+    try:
+        cfg = excel_io.import_workbook(tmp, new_id)
+    except Exception as e:  # noqa
+        return jsonify(error=f"Файл не принят: {e}"), 400
+    finally:
+        os.remove(tmp)
+    return jsonify(config=normalize_config(cfg))
+
+
+@app.get("/admin/test/<int:tid>/questions.xlsx")
+@admin_required
+def admin_export_questions(tid):
+    t = test_by_id(tid)
+    bio = excel_io.export_workbook(json.loads(t["config_json"]), STAGE_TYPES)
+    return send_file(bio, as_attachment=True, download_name=f"voprosy_test_{t['id']}.xlsx")
+
+
+@app.post("/admin/api/test/<int:tid>/copy")
+@admin_required
+def admin_copy_test(tid):
+    t = test_by_id(tid)
+    nid = exe("INSERT INTO tests(name, token, created_at, updated_at, config_json, status) VALUES(?,?,?,?,?,?)",
+              (("Копия: " + t["name"])[:200], secrets.token_urlsafe(7), now(), now(), t["config_json"], "draft"))
+    return jsonify(id=nid)
+
+
+def delete_session_files(sid):
+    shutil.rmtree(os.path.join(SNAPS, str(sid)), ignore_errors=True)
+
+
+def delete_sessions(where, args):
+    for r in qa(f"SELECT id FROM sessions WHERE {where}", args):
+        exe("DELETE FROM answers WHERE session_id=?", (r["id"],))
+        exe("DELETE FROM events WHERE session_id=?", (r["id"],))
+        exe("DELETE FROM sessions WHERE id=?", (r["id"],))
+        delete_session_files(r["id"])
+        broadcast(r["id"], "examinee", {"type": "state"})
+
+
+@app.post("/admin/api/test/<int:tid>/delete")
+@admin_required
+def admin_delete_test(tid):
+    t = test_by_id(tid)
+    data = request.get_json(force=True)
+    n = test_counts(tid)["total"]
+    if n and (data.get("confirm") or "").strip() != t["name"].strip():
+        return jsonify(error="Для удаления впишите точное название теста"), 400
+    delete_sessions("test_id=?", (tid,))
+    exe("DELETE FROM tests WHERE id=?", (tid,))
+    gc_images(min_age=0)
+    return jsonify(ok=True)
+
+
+@app.post("/admin/api/test/<int:tid>/preview")
+@admin_required
+def admin_preview(tid):
+    t = test_by_id(tid)
+    cfg = normalize_config(json.loads(t["config_json"]))
+    if not cfg["stages"] or any(not st["items"] for st in cfg["stages"]):
+        return jsonify(error="Сначала добавьте этапы и вопросы и сохраните тест"), 400
+    delete_sessions("preview=1 AND created_at<?", (now() - 6 * 3600,))
+    token = secrets.token_urlsafe(9)
+    exe("INSERT INTO sessions(token, test_id, preview, fio, branch, position, created_at, config_json, status) "
+        "VALUES(?,?,?,?,?,?,?,?,?)", (token, tid, 1, "Просмотр глазами работника", "", "", now(),
+                                      json.dumps(cfg, ensure_ascii=False), "wait"))
+    return jsonify(url=url_for("examinee_page", token=token))
 
 
 @app.get("/admin/api/test/<int:tid>")
 @admin_required
 def admin_test(tid):
     t = test_by_id(tid)
-    sess = [tick(r["id"]) for r in qa("SELECT id FROM sessions WHERE test_id=? ORDER BY id", (tid,))]
-    briefs = [session_brief(s) for s in sess]
+    sess = [tick(r["id"]) for r in qa("SELECT id FROM sessions WHERE test_id=? AND preview=0 ORDER BY id", (tid,))]
+    briefs = []
+    for s in sess:
+        b = session_brief(s)
+        b["status_text"] = status_text(b)
+        briefs.append(b)
     ids = [s["id"] for s in sess]
-    feed = []
+    feed, snaps = [], 0
     if ids:
         marks = ",".join("?" * len(ids))
         for e in qa(f"SELECT e.*, s.fio FROM events e JOIN sessions s ON s.id=e.session_id WHERE e.session_id "
                     f"IN ({marks}) AND e.kind IN ('violation','manual','reload') ORDER BY e.id DESC LIMIT 50", ids):
             feed.append(dict(e))
-    qs = json.loads(t["questions_json"])
-    ready = {n: sum(1 for b in briefs if b["status"] == f"wait{n}") for n in (1, 2, 3)}
-    running = {n: sum(1 for b in briefs if b["status"] == f"stage{n}") for n in (1, 2, 3)}
+        snaps = q1(f"SELECT COUNT(*) n FROM events WHERE session_id IN ({marks}) AND "
+                   f"(cam_file IS NOT NULL OR screen_file IS NOT NULL)", ids)["n"]
+    cfg = json.loads(t["config_json"])
+    n = len(cfg["stages"])
+    ready = [sum(1 for b in briefs if b["status"] == "wait" and b["stage_index"] == i) for i in range(n)]
+    runs = [sum(1 for b in briefs if b["status"] == "run" and b["stage_index"] == i) for i in range(n)]
     return jsonify(test={"id": t["id"], "name": t["name"], "is_open": bool(t["is_open"]),
                          "link": url_for("register_page", ttoken=t["token"]),
-                         "stage1_minutes": round(t["stage1_seconds"] / 60, 1), "blitz_seconds": t["blitz_seconds"],
-                         "reload_limit": t["reload_limit"], "counts": {k: len(v) for k, v in qs.items()}},
-                   sessions=briefs, feed=feed, ready=ready, running=running, ice=ICE_SERVERS, now=now(),
+                         "stages": [{"title": st["title"], "type": st["type"], "count": len(st["items"]),
+                                     "max": stage_max(st)} for st in cfg["stages"]]},
+                   sessions=briefs, feed=feed, ready=ready, running=runs, snaps=snaps, ice=ICE_SERVERS, now=now(),
                    base=public_base())
 
 
 @app.post("/admin/api/test/<int:tid>/action")
 @admin_required
 def admin_test_action(tid):
-    t = test_by_id(tid)
-    data = request.get_json(silent=True) or request.form
+    test_by_id(tid)
+    data = request.get_json(force=True)
     act = data.get("action")
     if act == "start_all":
-        n = int(data["stage"])
+        i = int(data["stage"])
         started = 0
-        for r in qa("SELECT id FROM sessions WHERE test_id=? AND status=?", (tid, f"wait{n}")):
-            if start_stage(tick(r["id"]), n):
+        for r in qa("SELECT id FROM sessions WHERE test_id=? AND preview=0 AND status='wait' AND stage_index=?",
+                    (tid, i)):
+            if start_stage(tick(r["id"]), i):
                 started += 1
         return jsonify(ok=True, started=started)
     if act in ("open", "close"):
         exe("UPDATE tests SET is_open=? WHERE id=?", (1 if act == "open" else 0, tid))
         return jsonify(ok=True)
-    if act == "settings":
-        try:
-            s1, b, r = _parse_settings(data)
-        except ValueError as e:
-            msg = str(e)
-            return jsonify(error=msg[:1].upper() + msg[1:]), 400
-        name = " ".join((data.get("name") or "").split())
-        if name:
-            exe("UPDATE tests SET name=? WHERE id=?", (name[:200], tid))
-        exe("UPDATE tests SET stage1_seconds=?, blitz_seconds=?, reload_limit=? WHERE id=?", (s1, b, r, tid))
-        return jsonify(ok=True)
-    if act == "questions":
-        f = request.files.get("file")
-        if not f or not f.filename:
-            return jsonify(error="Выберите файл .xlsx"), 400
-        try:
-            qs = _save_questions_upload(f, os.path.join(TEST_FILES, f"{tid}.xlsx"))
-        except ValueError as e:
-            msg = str(e)
-            return jsonify(error=msg[:1].upper() + msg[1:]), 400
-        exe("UPDATE tests SET questions_json=? WHERE id=?", (json.dumps(qs, ensure_ascii=False), tid))
-        return jsonify(ok=True, counts={k: len(v) for k, v in qs.items()})
-    if act == "delete":
-        if q1("SELECT COUNT(*) n FROM sessions WHERE test_id=?", (tid,))["n"]:
-            return jsonify(error="В тесте уже есть участники — его можно только закрыть"), 409
-        exe("DELETE FROM tests WHERE id=?", (t["id"],))
-        return jsonify(ok=True)
+    if act == "delete_snaps":
+        if (data.get("confirm") or "").strip().upper() != "УДАЛИТЬ":
+            return jsonify(error="Для подтверждения впишите слово УДАЛИТЬ"), 400
+        cnt = 0
+        for r in qa("SELECT id FROM sessions WHERE test_id=?", (tid,)):
+            cnt += q1("SELECT COUNT(*) n FROM events WHERE session_id=? AND (cam_file IS NOT NULL OR screen_file IS "
+                      "NOT NULL)", (r["id"],))["n"]
+            exe("UPDATE events SET cam_file=NULL, screen_file=NULL, snap_deleted=1 WHERE session_id=? AND "
+                "(cam_file IS NOT NULL OR screen_file IS NOT NULL)", (r["id"],))
+            delete_session_files(r["id"])
+            notify(r["id"])
+        return jsonify(ok=True, deleted=cnt)
     abort(400)
 
 
-@app.get("/admin/test/<int:tid>/questions.xlsx")
+@app.get("/admin/api/test/<int:tid>/snaps-size")
 @admin_required
-def admin_test_questions(tid):
-    t = test_by_id(tid)
-    path = os.path.join(TEST_FILES, f"{tid}.xlsx")
-    if not os.path.exists(path):
-        path = DEFAULT_QUESTIONS
-    return send_file(path, as_attachment=True, download_name=f"voprosy_test_{t['id']}.xlsx")
+def admin_snaps_size(tid):
+    total, files = 0, 0
+    for r in qa("SELECT id FROM sessions WHERE test_id=?", (tid,)):
+        d = os.path.join(SNAPS, str(r["id"]))
+        if os.path.isdir(d):
+            for n in os.listdir(d):
+                total += os.path.getsize(os.path.join(d, n))
+                files += 1
+    return jsonify(files=files, mb=round(total / 1024 / 1024, 1))
 
 
-@app.get("/admin/questions-template.xlsx")
-@admin_required
-def admin_template():
-    return send_file(DEFAULT_QUESTIONS, as_attachment=True, download_name="shablon_voprosov.xlsx")
+# ---------------------------------------------------------------- проверяющий: участник
+def admin_state(s):
+    d = session_brief(s)
+    d["status_text"] = status_text(d)
+    cfg = cfg_of(s)
+    t = q1("SELECT id, name FROM tests WHERE id=?", (s["test_id"],))
+    d["test"] = dict(t) if t else None
+    d["grade_comment"] = s["grade_comment"] or ""
+    ans = {(r["stage"], r["qid"]): r for r in qa("SELECT * FROM answers WHERE session_id=?", (s["id"],))}
+    sit = []
+    for i, st in enumerate(cfg["stages"]):
+        if st["type"] != "situation":
+            continue
+        items = []
+        for it in st["items"]:
+            a = ans.get((i, it["id"]))
+            items.append({"id": it["id"], "text": it["text"], "image": it["image"], "max": it["max"],
+                          "answer": json.loads(a["answer"]) if a and a["answer"] else {},
+                          "score": a["score"] if a else None})
+        sit.append({"stage": i, "title": st["title"], "fields": st["fields"], "items": items})
+    d["situation"] = sit
+    d["stages"] = [{"title": st["title"], "type": st["type"]} for st in cfg["stages"]]
+    d["events"] = [dict(e) for e in qa("SELECT * FROM events WHERE session_id=? ORDER BY id DESC", (s["id"],))]
+    d["ice"] = ICE_SERVERS
+    return d
 
 
 @app.get("/admin/api/session/<int:sid>")
@@ -834,30 +1053,36 @@ def admin_action(sid):
     elif act == "manual":
         add_event(sid, "manual", "Нарушение зафиксировано проверяющим", source="examiner",
                   comment=(data.get("comment") or "")[:500], cam=data.get("cam"), screen=data.get("screen"))
-    elif act == "stage2":
-        sc = data.get("score")
-        if sc in ("", None):
-            sc = None
-        else:
-            try:
-                sc = float(str(sc).replace(",", "."))
-                assert 0 <= sc <= 10
-            except Exception:
-                return jsonify(error="Балл за этап 2 — от 0 до 10"), 400
-        exe("UPDATE sessions SET stage2_score=?, stage2_comment=? WHERE id=?",
-            (sc, (data.get("comment") or "")[:2000], sid))
+    elif act == "grade":
+        cfg = cfg_of(s)
+        for g in data.get("grades", []):
+            i, qid, val = int(g["stage"]), str(g["qid"]), g.get("score")
+            st = cfg["stages"][i]
+            it = next((x for x in st["items"] if x["id"] == qid), None)
+            if st["type"] != "situation" or not it:
+                continue
+            if val in ("", None):
+                sc = None
+            else:
+                try:
+                    sc = float(str(val).replace(",", "."))
+                except ValueError:
+                    return jsonify(error="Балл должен быть числом"), 400
+                if not 0 <= sc <= it["max"]:
+                    return jsonify(error=f"Балл за задание — от 0 до {it['max']:g}"), 400
+            row = q1("SELECT answer FROM answers WHERE session_id=? AND stage=? AND qid=?", (sid, i, qid))
+            exe("INSERT OR REPLACE INTO answers VALUES(?,?,?,?,?,?)",
+                (sid, i, qid, row["answer"] if row else "", sc, now()))
+        exe("UPDATE sessions SET grade_comment=? WHERE id=?", ((data.get("comment") or "")[:2000], sid))
     elif act == "finish":
         exe("UPDATE sessions SET status='done', deadline=NULL, remaining=NULL, paused=0, finished_at=? WHERE id=?",
             (now(), sid))
         add_event(sid, "stage", "Проверяющий досрочно завершил тест", source="examiner",
                   comment=(data.get("comment") or "")[:500])
     elif act == "delete":
-        exe("DELETE FROM answers WHERE session_id=?", (sid,))
-        exe("DELETE FROM events WHERE session_id=?", (sid,))
-        exe("DELETE FROM sessions WHERE id=?", (sid,))
-        shutil.rmtree(os.path.join(SNAPS, str(sid)), ignore_errors=True)
-        broadcast(sid, "examinee", {"type": "state"})
+        delete_sessions("id=?", (sid,))
         broadcast(sid, "examiner", {"type": "update", "sid": sid})
+        gc_images()
         return jsonify(ok=True, test_id=s["test_id"])
     else:
         abort(400)
@@ -871,84 +1096,49 @@ def admin_snap(sid, name):
     return send_from_directory(os.path.join(SNAPS, str(sid)), name)
 
 
+# ---------------------------------------------------------------- выгрузки
 def fmt_ts(ts):
     return datetime.fromtimestamp(ts).strftime("%d.%m.%Y %H:%M:%S") if ts else ""
+
+
+def collect_results(tid=None):
+    tests = {t["id"]: t["name"] for t in qa("SELECT id, name FROM tests")}
+    if tid:
+        ids = qa("SELECT id FROM sessions WHERE test_id=? AND preview=0 ORDER BY id", (tid,))
+    else:
+        ids = qa("SELECT id FROM sessions WHERE preview=0 ORDER BY test_id, id")
+    out = []
+    for r in ids:
+        s = tick(r["id"])
+        b = session_brief(s)
+        b["status_text"] = status_text(b)
+        b["test_name"] = tests.get(s["test_id"], "")
+        b["created_ts"] = s["created_at"]
+        b["finished_ts"] = s["finished_at"]
+        b["grade_comment"] = s["grade_comment"] or ""
+        b["config"] = cfg_of(s)
+        b["answers"] = {(a["stage"], a["qid"]): dict(a) for a in qa("SELECT * FROM answers WHERE session_id=?",
+                                                                     (s["id"],))}
+        b["events"] = [dict(e) for e in qa("SELECT * FROM events WHERE session_id=? ORDER BY id", (s["id"],))]
+        out.append(b)
+    return out
 
 
 @app.get("/admin/export.xlsx")
 @admin_required
 def admin_export():
     tid = request.args.get("test", type=int)
-    wb = Workbook()
-    head, fill = Font(bold=True, color="FFFFFF"), PatternFill("solid", fgColor="1F4E78")
-
-    def sheet(ws, header, rows, widths):
-        ws.append(header)
-        for c in ws[1]:
-            c.font, c.fill = head, fill
-            c.alignment = Alignment(wrap_text=True, vertical="center")
-        for r in rows:
-            ws.append(r)
-        for i, w in enumerate(widths):
-            ws.column_dimensions[ws.cell(1, i + 1).column_letter].width = w
-        for row in ws.iter_rows(min_row=2):
-            for c in row:
-                c.alignment = Alignment(wrap_text=True, vertical="top")
-        ws.freeze_panes = "A2"
-        ws.auto_filter.ref = ws.dimensions
-
-    tests = {t["id"]: t["name"] for t in qa("SELECT id, name FROM tests")}
-    if tid:
-        ids = qa("SELECT id FROM sessions WHERE test_id=? ORDER BY id", (tid,))
-    else:
-        ids = qa("SELECT id FROM sessions ORDER BY id")
-    rows, arows, erows = [], [], []
-    for r in ids:
-        s = tick(r["id"])
-        tname = tests.get(s["test_id"], "")
-        c1, t1 = score_stage(s, 1)
-        c3, t3 = score_stage(s, 3)
-        viol = q1("SELECT COUNT(*) n FROM events WHERE session_id=? AND kind IN ('violation','manual','reload')",
-                  (s["id"],))["n"]
-        rows.append([s["id"], tname, s["fio"], s["branch"], s["position"], fmt_ts(s["created_at"]),
-                     STATUS_NAMES.get(s["status"]), c1, t1, s["stage2_score"], c3, t3,
-                     c1 + c3 + (s["stage2_score"] or 0), viol, s["reload_count"], s["stage2_comment"] or ""])
-        qs = json.loads(s["questions_json"])
-        ans = {(a["stage"], a["qid"]): a for a in qa("SELECT * FROM answers WHERE session_id=?", (s["id"],))}
-        for st in (1, 2, 3):
-            for q in qs[str(st)]:
-                a = ans.get((st, q["id"]))
-                if st == 2:
-                    v = json.loads(a["answer"]) if a and a["answer"] else {}
-                    txt = "\n".join(f"{k}: {v.get(k, '')}" for k in ("Нарушения", "Действия", "Организация работ"))
-                    arows.append([s["id"], s["fio"], st, q["id"], q["text"], txt, "", "",
-                                  fmt_ts(a["ts"]) if a else ""])
-                else:
-                    given = a["answer"] if a else ""
-                    arows.append([s["id"], s["fio"], st, q["id"], q["text"],
-                                  f"{given}) {q['options'].get(given, '')}" if given else "нет ответа",
-                                  f"{q['right']}) {q['options'][q['right']]}",
-                                  "да" if a and a["correct"] else "нет", fmt_ts(a["ts"]) if a else ""])
-        for e in qa("SELECT * FROM events WHERE session_id=? ORDER BY id", (s["id"],)):
-            erows.append([s["id"], s["fio"], fmt_ts(e["ts"]),
-                           {"violation": "Нарушение (авто)", "manual": "Нарушение (проверяющий)",
-                            "reload": "Обновление страницы", "stage": "Ход теста", "info": "Информация"}
-                           .get(e["kind"], e["kind"]), e["text"], e["comment"] or "",
-                           "есть" if e["cam_file"] or e["screen_file"] else ""])
-    ws = wb.active
-    ws.title = "Результаты"
-    sheet(ws, ["№", "Тест", "ФИО", "Филиал", "Должность", "Дата", "Статус", "Этап 1 (балл)", "Этап 1 (всего)",
-               "Этап 2 (0–10)", "Этап 3 (балл)", "Этап 3 (всего)", "ИТОГО", "Нарушений", "Обновлений страницы",
-               "Комментарий к этапу 2"], rows, [5, 26, 30, 18, 20, 16, 20, 10, 10, 10, 10, 10, 9, 11, 12, 40])
-    sheet(wb.create_sheet("Ответы"), ["№", "ФИО", "Этап", "ID", "Вопрос", "Ответ", "Правильный ответ",
-                                      "Верно", "Время"], arows, [6, 28, 6, 6, 50, 45, 35, 7, 18])
-    sheet(wb.create_sheet("Журнал"), ["№", "ФИО", "Время", "Тип", "Событие", "Комментарий", "Снимок"],
-          erows, [6, 28, 18, 22, 55, 35, 8])
-    bio = io.BytesIO()
-    wb.save(bio)
-    bio.seek(0)
+    bio = excel_io.export_results(collect_results(tid), fmt_ts)
     prefix = f"test_{tid}_" if tid else ""
     return send_file(bio, as_attachment=True, download_name=f"rezultaty_{prefix}{datetime.now():%Y%m%d_%H%M}.xlsx")
+
+
+@app.get("/admin/test/<int:tid>/protocol.docx")
+@admin_required
+def admin_protocol(tid):
+    t = test_by_id(tid)
+    bio = protocol.build(COMPANY, t["name"], json.loads(t["config_json"]), collect_results(tid))
+    return send_file(bio, as_attachment=True, download_name=f"protokol_test_{tid}_{datetime.now():%Y%m%d}.docx")
 
 
 # ---------------------------------------------------------------- WebSocket (видео и уведомления)
@@ -983,7 +1173,7 @@ def ws_examinee(ws, token):
         if not r["examinee"]:
             # Работник пропал (закрыл страницу, пропала сеть) — останавливаем время
             s = q1("SELECT * FROM sessions WHERE id=?", (sid,))
-            if s and s["status"] not in ("new", "setup", "done"):
+            if s and running(s) and not s["preview"]:
                 if do_pause(sid, "disconnect"):
                     add_event(sid, "info", "Связь со страницей работника потеряна, время остановлено")
                     notify(sid)

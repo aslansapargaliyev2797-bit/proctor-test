@@ -101,3 +101,17 @@ th { font-size: 12px; color: var(--muted); font-weight: 600; text-transform: upp
 .tile .tb { padding: 8px 10px; font-size: 13px; }
 details > summary { list-style: none; }
 details[open] > summary { margin-bottom: 10px; }
+
+/* ---------- конструктор */
+.edbar { position: sticky; top: 0; z-index: 20; background: #fff; border-bottom: 1px solid var(--line); box-shadow: 0 2px 6px rgba(0,0,0,.05); }
+.ihead { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-bottom: 6px; }
+.ihead .sp { flex: 1; }
+.item { border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; margin-bottom: 10px; background: #fafbfc; }
+.has-err { border-color: var(--bad) !important; box-shadow: 0 0 0 2px var(--badbg); }
+.optrow { display: flex; gap: 8px; align-items: center; margin: 4px 0; }
+.optrow input[type=text] { flex: 1; }
+.optrow input[type=radio], .optrow input[type=checkbox] { width: 18px; height: 18px; flex: 0 0 auto; }
+.imgbox { margin-top: 8px; }
+.imgbox img { max-height: 160px; max-width: 100%; border-radius: 6px; border: 1px solid var(--line); display: block; margin-bottom: 6px; }
+.q img.qimg { max-width: 100%; max-height: 360px; border-radius: 8px; border: 1px solid var(--line); margin: 4px 0 10px; display: block; }
+.blitz-opts button.picked { border-color: var(--pri); background: #e3edf7; }

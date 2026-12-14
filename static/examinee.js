@@ -2,17 +2,12 @@
 const TOKEN = window.TOKEN;
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const STAGES = { 1: 'Классический тест', 2: 'Ситуационный тест', 3: 'Блиц' };
+const TYPE_NAMES = { choice: 'Тест с вариантами', situation: 'Ситуационные задания', blitz: 'Блиц' };
 const PAUSE_TEXT = {
   hidden: 'Вы ушли с вкладки теста.', blur: 'Вы переключились на другое окно или программу.',
   fullscreen: 'Вы вышли из полноэкранного режима.', screen: 'Показ экрана остановлен.',
   camera: 'Камера отключена.', reload: 'Страница была обновлена.', disconnect: 'Связь с сервером прерывалась.',
 };
-const S2_FIELDS = [
-  ['Нарушения', 'Какие нарушения вы видите на изображении?'],
-  ['Действия', 'Какие действия необходимо предпринять?'],
-  ['Организация работ', 'Как организовать эту работу безопасно?'],
-];
 
 let S = null;                 // состояние с сервера
 let camStream = null, scrStream = null;
@@ -111,7 +106,7 @@ function snapshot() {
 }
 
 // ---------------------------------------------------------------- нарушения
-const testRunning = () => S && !['new', 'setup', 'done'].includes(S.status);
+const testRunning = () => S && !S.preview && ['wait', 'run'].includes(S.status);
 
 async function violation(reason) {
   if (unloading || !monitoring || !testRunning()) return;
@@ -219,7 +214,7 @@ let panelErr = '';
 function panelError(t) { panelErr = t; }
 
 function needPanel() {
-  if (!S) return false;
+  if (!S || S.preview) return false;
   if (S.status === 'setup') return true;
   if (!testRunning()) return false;
   return !monitoring || !!localPause || S.paused || S.blocked;
@@ -264,122 +259,137 @@ function renderPanel() {
 }
 
 function stepper(cur) {
-  return '<div class="stepper">' + [1, 2, 3].map((n) => {
-    const cls = n < cur ? 'done' : n === cur ? 'cur' : '';
-    return `<div class="${cls}">${n}. ${STAGES[n]}</div>`;
+  return '<div class="stepper">' + S.stages.map((st, i) => {
+    const cls = i < cur ? 'done' : i === cur ? 'cur' : '';
+    return `<div class="${cls}">${i + 1}. ${esc(st.title)}</div>`;
   }).join('') + '</div>';
 }
+
+const fmtNum = (x) => (Number.isInteger(x) ? String(x) : String(+x.toFixed(2)).replace('.', ','));
+function plural(n, one, few, many) {
+  const m10 = n % 10, m100 = n % 100;
+  return m10 === 1 && m100 !== 11 ? one : m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14) ? few : many;
+}
+
+function stageInfo(st) {
+  if (st.type === 'blitz') return `${st.count} ${plural(st.count, 'вопрос', 'вопроса', 'вопросов')}, на каждый — ${st.seconds} секунд. Вопросы переключаются автоматически, вернуться к предыдущему нельзя.`;
+  const time = st.minutes ? ` На этап даётся ${fmtNum(+st.minutes)} мин. Когда время закончится, этап завершится автоматически, ответы сохранятся.` : ' Время не ограничено.';
+  if (st.type === 'situation') return `${st.count} ${plural(st.count, 'задание', 'задания', 'заданий')} с изображениями. По каждому нужно письменно ответить: ${st.fields.map((f) => '«' + f + '»').join(', ')}.${time}`;
+  return `${st.count} ${plural(st.count, 'вопрос', 'вопроса', 'вопросов')} с вариантами ответа.${time}`;
+}
+
+function imgHtml(src) { return src ? `<img class="qimg" src="${esc(src)}" alt="">` : ''; }
 
 function render() {
   renderPanel();
   if (!S) return;
-  const key = S.status + (S.blitz ? ':' + S.blitz.index : '');
+  const key = S.status + ':' + S.stage_index + (S.blitz ? ':' + S.blitz.index : '');
   if (key === renderedKey) return;
   renderedKey = key;
   const app = $('app');
-  const st = S.status;
-  if (st === 'new') {
-    app.innerHTML = `<div class="card"><h2>Согласие на обработку персональных данных</h2>
-      <p>Вы: <b>${esc(S.fio)}</b></p>
-      <p>Во время тестирования проверяющий в реальном времени видит изображение с камеры вашего компьютера и ваш рабочий стол.
-      Видео не записывается. При нарушениях правил (переход на другую вкладку или окно, выход из полноэкранного режима,
-      отключение камеры или показа экрана) делается и сохраняется снимок камеры и экрана, событие записывается в журнал.</p>
-      <p>Сохраняются: ФИО, филиал, должность, ответы, баллы, журнал событий и снимки нарушений. Данные обрабатываются
-      в соответствии с Законом Республики Казахстан от 21 мая 2013 года № 94-V «О персональных данных и их защите».</p>
-      <label style="display:flex;gap:8px;align-items:flex-start;color:var(--ink);font-size:15px">
-        <input type="checkbox" id="agree" style="margin-top:4px"> Я согласен(-на) на обработку персональных данных и наблюдение во время теста</label>
-      <p><button id="bAgree" disabled>Продолжить</button></p></div>`;
-    $('agree').onchange = () => { $('bAgree').disabled = !$('agree').checked; };
-    $('bAgree').onclick = async () => setState(await api('consent', {}));
-  } else if (st === 'setup') {
+  const st = S.status, i = S.stage_index, stage = S.stages[i];
+  if (S.preview) $('who').innerHTML = '<span class="badge warn">ПРОСМОТР — ответы не сохраняются в результаты</span>';
+  if (st === 'setup') {
     app.innerHTML = `<div class="card"><h2>Подготовка</h2><p>Следуйте указаниям в окне поверх страницы.</p></div>`;
-  } else if (st.startsWith('wait')) {
-    const n = +st.slice(4);
-    const info = {
-      1: `${S.counts[1]} вопросов с вариантами ответа, на этап даётся ${S.stage1_minutes} минут. Когда время закончится, этап завершится автоматически, засчитываются только данные ответы.`,
-      2: `${S.counts[2]} задания с изображениями. По каждому нужно письменно ответить: какие нарушения вы видите, какие действия нужны и как организовать работу безопасно.`,
-      3: `${S.counts[3]} коротких вопросов, на каждый — ${S.blitz_seconds} секунд. Вопросы переключаются автоматически, вернуться к предыдущему нельзя.`,
-    }[n];
-    app.innerHTML = stepper(n) + `<div class="card"><h2>Этап ${n}. ${STAGES[n]}</h2><p>${info}</p>
-      <p class="badge warn">Дождитесь сигнала проверяющего: этап начнётся автоматически.</p></div>`;
-  } else if (st === 'stage1') renderStage1();
-  else if (st === 'stage2') renderStage2();
-  else if (st === 'stage3') renderStage3();
-  else if (st === 'done') {
-    const r = S.result;
-    app.innerHTML = stepper(4) + `<div class="card"><h2>Тестирование завершено</h2>
-      <p>Этап 1 «Классический тест»: <b>${r.s1[0]} из ${r.s1[1]}</b></p>
-      <p>Этап 2 «Ситуационный тест»: <b>${r.s2 == null ? 'оценивается проверяющим' : r.s2 + ' из 10'}</b></p>
-      <p>Этап 3 «Блиц»: <b>${r.s3[0]} из ${r.s3[1]}</b></p>
-      <p class="muted">Можно закрыть страницу и выйти из полноэкранного режима.</p></div>`;
+  } else if (st === 'wait') {
+    app.innerHTML = stepper(i) + `<div class="card"><h2>Этап ${i + 1}. ${esc(stage.title)}</h2><p>${stageInfo(stage)}</p>
+      ${S.preview ? '<p><button id="bSelf">Начать этап (в просмотре — без проверяющего)</button></p>'
+        : '<p class="badge warn">Дождитесь сигнала проверяющего: этап начнётся автоматически.</p>'}</div>`;
+    if ($('bSelf')) $('bSelf').onclick = async () => setState(await api('self_start', {}));
+  } else if (st === 'run') {
+    if (stage.type === 'blitz') renderBlitz(); else if (stage.type === 'situation') renderSituation(); else renderChoice();
+  } else if (st === 'done') {
+    const [scores, total, max] = S.result;
+    app.innerHTML = stepper(S.stages.length) + `<div class="card"><h2>Тестирование завершено</h2>
+      <table>${scores.map((x, k) => `<tr><td>Этап ${k + 1} «${esc(x.title)}»</td><td><b>${x.type === 'situation' && !x.graded ? 'оценивается проверяющим' : fmtNum(x.score) + ' из ' + fmtNum(x.max)}</b></td></tr>`).join('')}
+      <tr><td><b>Итого</b></td><td><b>${fmtNum(total)} из ${fmtNum(max)}</b>${scores.some((x) => !x.graded) ? ' <span class="muted">(без неоценённых заданий)</span>' : ''}</td></tr></table>
+      <p class="muted" style="margin-top:12px">${S.preview ? 'Это был просмотр — результат никуда не записан. Вкладку можно закрыть.' : 'Можно закрыть страницу и выйти из полноэкранного режима.'}</p></div>`;
     monitoring = false;
-    try { if (window.TEST_TOKEN) localStorage.removeItem('ica_test_' + window.TEST_TOKEN); } catch (e) { /* */ }
+    try { if (window.TEST_TOKEN && !S.preview) localStorage.removeItem('ica_test_' + window.TEST_TOKEN); } catch (e) { /* */ }
     try { camStream && camStream.getTracks().forEach((t) => t.stop()); scrStream && scrStream.getTracks().forEach((t) => t.stop()); } catch (e) { /* */ }
     $('selfCam').classList.add('hidden');
     if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
   }
 }
 
-function timerHtml() { return '<span class="timer" id="tm">--:--</span>'; }
+function timerHtml() { return '<span class="timer" id="tm"></span>'; }
+const optKind = (q) => (q.multi ? 'checkbox' : 'radio');
 
-function renderStage1() {
-  const qs = S.questions;
-  $('app').innerHTML = stepper(1) + `<div class="sticky"><b>Этап 1. Классический тест</b><span>Осталось: ${timerHtml()}</span></div>` +
-    qs.map((q, i) => `<div class="q" id="q_${esc(q.id)}"><div class="qt">${i + 1}. ${esc(q.text)}</div>` +
-      ['A', 'B', 'C', 'D'].filter((k) => q.options[k]).map((k) => `<label class="opt">
-        <input type="radio" name="r_${esc(q.id)}" value="${k}" ${S.answers[q.id] === k ? 'checked' : ''}>
-        <span><b>${k})</b> ${esc(q.options[k])}</span></label>`).join('') + '</div>').join('') +
-    '<div class="card"><button id="bFin1">Завершить этап 1</button></div>';
+function renderChoice() {
+  const i = S.stage_index, stage = S.stages[i], qs = S.items;
+  $('app').innerHTML = stepper(i) + `<div class="sticky"><b>Этап ${i + 1}. ${esc(stage.title)}</b><span>${stage.minutes ? 'Осталось: ' + timerHtml() : ''}</span></div>` +
+    qs.map((q, n) => `<div class="q" id="q_${esc(q.id)}"><div class="qt">${n + 1}. ${esc(q.text)}</div>${imgHtml(q.image)}
+      ${q.multi ? '<div class="muted" style="margin-bottom:4px">Выберите все правильные варианты</div>' : ''}` +
+      q.options.map((o, k) => `<label class="opt">
+        <input type="${optKind(q)}" name="r_${esc(q.id)}" value="${k}" ${(S.answers[q.id] || []).includes(k) ? 'checked' : ''}>
+        <span><b>${k + 1})</b> ${esc(o)}</span></label>`).join('') + '</div>').join('') +
+    `<div class="card"><button id="bFin">Завершить этап ${i + 1}</button></div>`;
   qs.forEach((q) => document.querySelectorAll(`input[name="r_${CSS.escape(q.id)}"]`).forEach((inp) => {
-    inp.onchange = () => { $('q_' + q.id).classList.remove('missing'); api('answer', { stage: 1, qid: q.id, answer: inp.value }).catch(() => {}); };
+    inp.onchange = () => {
+      $('q_' + q.id).classList.remove('missing');
+      const vals = [...document.querySelectorAll(`input[name="r_${CSS.escape(q.id)}"]:checked`)].map((x) => +x.value);
+      api('answer', { stage: i, qid: q.id, answer: vals }).catch(() => {});
+    };
   }));
-  $('bFin1').onclick = () => {
-    const miss = qs.map((q, i) => [q, i + 1]).filter(([q]) => !document.querySelector(`input[name="r_${CSS.escape(q.id)}"]:checked`));
-    if (!miss.length) return confirmBox('Завершить этап 1? Изменить ответы после этого будет нельзя.', finish1);
+  $('bFin').onclick = () => {
+    const miss = qs.map((q, n) => [q, n + 1]).filter(([q]) => !document.querySelector(`input[name="r_${CSS.escape(q.id)}"]:checked`));
+    const fin = async () => setState(await api('finish', { stage: i }));
+    if (!miss.length) return confirmBox(`Завершить этап ${i + 1}? Изменить ответы после этого будет нельзя.`, fin);
     miss.forEach(([q]) => $('q_' + q.id).classList.add('missing'));
-    confirmBox(`Вы не ответили на вопросы № ${miss.map((m) => m[1]).join(', ')}. Они будут засчитаны как неверные.`, finish1,
+    confirmBox(`Вы не ответили на вопросы № ${miss.map((m) => m[1]).join(', ')}. Они будут засчитаны как неверные.`, fin,
       'Всё равно завершить', 'Вернуться к вопросам');
   };
 }
-async function finish1() { setState(await api('finish', { stage: 1 })); }
 
-function renderStage2() {
-  const qs = S.questions;
-  $('app').innerHTML = stepper(2) + '<div class="sticky"><b>Этап 2. Ситуационный тест</b><span class="muted">Ответы сохраняются автоматически</span></div>' +
-    qs.map((q, i) => `<div class="card task"><h3>Задание ${i + 1}</h3>${q.image ? `<img src="${esc(q.image)}" alt="">` : ''}
-      <p>${esc(q.text)}</p>` + S2_FIELDS.map(([k, lbl]) => `<label>${lbl}</label>
-      <textarea data-q="${esc(q.id)}" data-k="${k}">${esc((S.answers[q.id] || {})[k] || '')}</textarea><div style="height:10px"></div>`).join('') +
-      '</div>').join('') + '<div class="card"><button id="bFin2">Завершить этап 2</button></div>';
+function renderSituation() {
+  const i = S.stage_index, stage = S.stages[i], qs = S.items;
+  $('app').innerHTML = stepper(i) + `<div class="sticky"><b>Этап ${i + 1}. ${esc(stage.title)}</b>
+      <span>${stage.minutes ? 'Осталось: ' + timerHtml() : '<span class="muted">Ответы сохраняются автоматически</span>'}</span></div>` +
+    qs.map((q, n) => `<div class="card task"><h3>Задание ${n + 1}</h3>${q.image ? `<img src="${esc(q.image)}" alt="">` : ''}
+      <p>${esc(q.text)}</p>` + stage.fields.map((f) => `<label>${esc(f)}</label>
+      <textarea data-q="${esc(q.id)}" data-k="${esc(f)}">${esc((S.answers[q.id] || {})[f] || '')}</textarea><div style="height:10px"></div>`).join('') +
+      '</div>').join('') + `<div class="card"><button id="bFin">Завершить этап ${i + 1}</button></div>`;
   document.querySelectorAll('textarea[data-q]').forEach((ta) => {
     ta.oninput = () => scheduleSave(ta.dataset.q);
-    ta.onpaste = () => api('event', { kind: 'violation', text: `Вставка текста из буфера обмена в ответ этапа 2 (${ta.dataset.q})` }).catch(() => {});
+    ta.onpaste = () => api('event', { kind: 'violation', text: `Вставка текста из буфера обмена в ответ (этап ${i + 1})` }).catch(() => {});
   });
-  $('bFin2').onclick = () => confirmBox('Завершить этап 2? Изменить ответы после этого будет нельзя.', async () => {
+  $('bFin').onclick = () => confirmBox(`Завершить этап ${i + 1}? Изменить ответы после этого будет нельзя.`, async () => {
     await Promise.all(qs.map((q) => saveTask(q.id)));
-    setState(await api('finish', { stage: 2 }));
+    setState(await api('finish', { stage: i }));
   });
 }
 function scheduleSave(qid) { clearTimeout(saveTimers[qid]); saveTimers[qid] = setTimeout(() => saveTask(qid), 700); }
 function saveTask(qid) {
   clearTimeout(saveTimers[qid]);
+  delete saveTimers[qid];
   const ans = {};
   document.querySelectorAll(`textarea[data-q="${CSS.escape(qid)}"]`).forEach((t) => { ans[t.dataset.k] = t.value; });
-  return api('answer', { stage: 2, qid, answer: ans }).catch(() => {});
+  return api('answer', { stage: S.stage_index, qid, answer: ans }).catch(() => {});
+}
+// перед автоматическим завершением этапа по времени — сохранить набранный текст
+function flushSituation() {
+  if (S && S.status === 'run' && S.stages[S.stage_index].type === 'situation') Object.keys(saveTimers).forEach((k) => saveTask(k));
 }
 
-function renderStage3() {
-  const b = S.blitz;
-  $('app').innerHTML = stepper(3) + `<div class="sticky"><b>Этап 3. Блиц — вопрос ${b.index + 1} из ${b.total}</b><span>${timerHtml()}</span></div>
+function renderBlitz() {
+  const i = S.stage_index, stage = S.stages[i], b = S.blitz, q = b.item;
+  $('app').innerHTML = stepper(i) + `<div class="sticky"><b>Этап ${i + 1}. ${esc(stage.title)} — вопрос ${b.index + 1} из ${b.total}</b><span>${timerHtml()}</span></div>
     <div class="card"><div class="bar"><div id="tbar" style="width:100%"></div></div>
-    <div class="blitz-q">${esc(b.question.text)}</div><div class="blitz-opts">` +
-    ['A', 'B', 'C', 'D'].filter((k) => b.question.options[k]).map((k) => `<button data-k="${k}"><b>${k})</b>&nbsp;${esc(b.question.options[k])}</button>`).join('') +
-    '</div></div>';
+    <div class="blitz-q">${esc(q.text)}</div>${imgHtml(q.image)}
+    ${q.multi ? '<div class="muted">Выберите все правильные варианты и нажмите «Ответить»</div>' : ''}<div class="blitz-opts">` +
+    q.options.map((o, k) => `<button data-k="${k}"><b>${k + 1})</b>&nbsp;${esc(o)}</button>`).join('') +
+    `</div>${q.multi ? '<p><button id="bAns" style="margin-top:14px">Ответить</button></p>' : ''}</div>`;
+  const send = async (vals) => {
+    document.querySelectorAll('.blitz-opts button, #bAns').forEach((x) => { x.disabled = true; });
+    try { setState(await api('answer', { stage: i, qid: q.id, answer: vals })); } catch (e) { refresh(); }
+  };
   document.querySelectorAll('.blitz-opts button').forEach((bt) => {
-    bt.onclick = async () => {
-      document.querySelectorAll('.blitz-opts button').forEach((x) => { x.disabled = true; });
-      try { setState(await api('answer', { stage: 3, qid: b.question.id, answer: bt.dataset.k })); } catch (e) { refresh(); }
+    bt.onclick = () => {
+      if (!q.multi) return send([+bt.dataset.k]);
+      bt.classList.toggle('picked');
     };
   });
+  if ($('bAns')) $('bAns').onclick = () => send([...document.querySelectorAll('.blitz-opts button.picked')].map((x) => +x.dataset.k));
 }
 
 function confirmBox(text, onYes, yes = 'Завершить', no = 'Отмена') {
@@ -393,14 +403,16 @@ function confirmBox(text, onYes, yes = 'Завершить', no = 'Отмена'
 let lastTimeoutCheck = 0;
 setInterval(() => {
   const el = $('tm');
-  if (!el || !S) return;
-  if (endAt == null) { el.textContent = S.paused ? 'пауза' : '--:--'; return; }
+  if (!el || !S || S.status !== 'run') return;
+  const stage = S.stages[S.stage_index];
+  if (endAt == null) { el.textContent = S.paused ? 'пауза' : ''; return; }
   const left = Math.max(0, (endAt - performance.now()) / 1000);
   const shown = S.paused ? (S.remaining || 0) : left;
   el.textContent = `${String(Math.floor(shown / 60)).padStart(2, '0')}:${String(Math.floor(shown % 60)).padStart(2, '0')}`;
-  el.classList.toggle('low', shown <= (S.status === 'stage3' ? 5 : 60));
-  if ($('tbar') && S.blitz_seconds) $('tbar').style.width = `${Math.min(100, (shown / S.blitz_seconds) * 100)}%`;
-  if (!S.paused && left <= 0 && Date.now() - lastTimeoutCheck > 1000) { lastTimeoutCheck = Date.now(); refresh(); }
+  el.classList.toggle('low', shown <= (stage.type === 'blitz' ? 5 : 60));
+  if ($('tbar') && stage.seconds) $('tbar').style.width = `${Math.min(100, (shown / stage.seconds) * 100)}%`;
+  if (!S.paused && left <= 1.5 && stage.type === 'situation') flushSituation();
+  if (!S.paused && left <= 0 && Date.now() - lastTimeoutCheck > 1000) { lastTimeoutCheck = Date.now(); setTimeout(refresh, 300); }
 }, 250);
 
 // ---------------------------------------------------------------- старт

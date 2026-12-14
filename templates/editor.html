@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="ru">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Конструктор теста</title><link rel="stylesheet" href="/static/style.css"></head>
+<body>
+<div class="top"><a href="/admin" id="back">← Все тесты</a><b>Конструктор теста</b><span id="hState"></span><span class="sp"></span>
+  <a id="toTest" class="hidden" href="#">Перейти к проведению теста →</a></div>
+<div class="edbar">
+  <div class="wrap" style="padding-top:10px;padding-bottom:10px;max-width:1100px">
+    <div class="row" style="align-items:center">
+      <div style="flex:3 1 340px"><input type="text" id="tName" placeholder="Название теста, например: Охрана труда — операторы КС" style="font-size:17px;font-weight:600"></div>
+      <div style="flex:0 0 auto;display:flex;gap:8px;flex-wrap:wrap">
+        <button class="sec" id="bDraft">Сохранить черновик</button>
+        <button id="bPublish">Создать тест</button>
+      </div>
+    </div>
+    <div style="display:flex;gap:14px;align-items:center;flex-wrap:wrap;margin-top:8px">
+      <span id="dirty" class="badge warn hidden">Есть несохранённые изменения</span>
+      <span id="saved" class="okmsg hidden" style="margin:0"></span>
+      <span class="sp" style="flex:1"></span>
+      <button class="sec small" id="bPreview">Посмотреть глазами работника</button>
+      <label class="btn sec small" style="margin:0;color:var(--pri)">Загрузить из Excel<input type="file" id="xlsIn" accept=".xlsx" class="hidden"></label>
+      <a class="btn sec small" id="xlsOut" href="#">Выгрузить в Excel</a>
+    </div>
+    <div id="topErr"></div>
+  </div>
+</div>
+<div class="wrap" style="max-width:1100px">
+  <div class="card hidden" id="pubNote"></div>
+  <div class="card">
+    <div class="row" style="align-items:center">
+      <div style="flex:3 1 400px"><b>Общие настройки</b>
+        <div class="muted">Порядок этапов — сверху вниз. Работник проходит этапы по очереди, каждый этап запускает проверяющий.</div></div>
+      <div style="flex:1 1 220px"><label>Лимит обновлений страницы (0 — без лимита)</label><input type="number" id="reloadLimit" min="0" max="50"></div>
+    </div>
+  </div>
+  <div id="stages"></div>
+  <div class="card" style="text-align:center">
+    <b>Добавить этап</b>
+    <div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap;margin-top:10px">
+      <button class="sec" data-add-stage="choice">+ Тест с вариантами</button>
+      <button class="sec" data-add-stage="situation">+ Ситуационные задания</button>
+      <button class="sec" data-add-stage="blitz">+ Блиц</button>
+    </div>
+    <div class="muted" style="margin-top:8px">Тест с вариантами — общий таймер на этап. Ситуационные — картинка и письменный ответ, оценивает проверяющий. Блиц — таймер на каждый вопрос.</div>
+  </div>
+</div>
+<div class="modal-bg hidden" id="modal"><div class="card" id="modalBody"></div></div>
+<script>window.TID = {{ tid }};</script>
+<script src="/static/editor.js"></script>
+</body>
+</html>
