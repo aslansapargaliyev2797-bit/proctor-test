@@ -112,3 +112,11 @@ questions.xlsx         демо-вопросы (образец пилота)
 .devcontainer/         настройка для GitHub Codespaces
 start.sh               запуск
 ```
+
+## Библиотеки без интернета
+
+В папке `wheels/` лежат готовые файлы python-docx и Pillow для Linux и Python 3.12 (как в Codespaces). Если сервер библиотек недоступен:
+
+```
+pip install --no-index --find-links wheels python-docx Pillow
+```

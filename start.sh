@@ -11,9 +11,12 @@ if python -c "import flask, flask_sock, openpyxl, docx, PIL" 2>/dev/null; then
   echo ">>> Библиотеки уже установлены."
 else
   echo ">>> Устанавливаю библиотеки (при медленной сети это может занять несколько минут)..."
+  # python-docx и Pillow лежат в папке wheels — ставятся без интернета
+  pip install --disable-pip-version-check --no-index --find-links wheels python-docx Pillow 2>&1 \
+    | grep --line-buffered -E "Successfully installed|already satisfied" | sed 's/^/    /'
   for attempt in 1 2 3; do
-    if pip install --disable-pip-version-check --timeout 60 --retries 10 -r requirements.txt \
-         2>&1 | grep -E "Successfully installed|already satisfied|ERROR|Retrying" | sed 's/^/    /'; then :; fi
+    if pip install --disable-pip-version-check --find-links wheels --timeout 60 --retries 10 -r requirements.txt \
+         2>&1 | grep --line-buffered -E "Successfully installed|already satisfied|ERROR|Retrying" | sed 's/^/    /'; then :; fi
     if python -c "import flask, flask_sock, openpyxl, docx, PIL" 2>/dev/null; then
       echo ">>> Библиотеки установлены."
       break
